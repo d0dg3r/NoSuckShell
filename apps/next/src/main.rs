@@ -29,7 +29,7 @@ mod proxmux_api;
 mod proxmux_secret;
 mod proxmux_store;
 
-use proxmux_api::{fetch_inventory, test_connection, InventoryItem};
+use proxmux_api::{fetch_inventory, guest_power, test_connection, InventoryItem};
 use proxmux_store::{load as load_proxmux, new_cluster_id, save as save_proxmux, ProxmuxFile, StoredCluster};
 
 
@@ -166,6 +166,7 @@ struct ProxmuxUi {
     selected_inventory: State<Option<String>>,
     favorites_only: State<bool>,
     http_proxy: State<String>,
+    pending_guest_power: State<Option<(String, String, u64, String)>>,
 }
 
 fn main() {
@@ -278,6 +279,7 @@ fn app() -> impl IntoElement {
         selected_inventory: use_state(|| None::<String>),
         favorites_only: use_state(|| false),
         http_proxy: use_state(|| load_proxmux(&next_data_dir()).http_proxy_url),
+        pending_guest_power: use_state(|| None::<(String, String, u64, String)>),
     };
     let pending_power = use_state(|| None::<(String, String)>);
     let state = WindowState {
@@ -626,27 +628,30 @@ fn side_panel(
                         .child(view_manager(state)),
                 )
                 .into_element(),
-            SideView::Proxmux => proxmux_panel(
-                proxmux_ui.proxmux,
-                proxmux_ui.adding_cluster,
-                proxmux_ui.editing_cluster_id,
-                proxmux_ui.confirming_remove,
-                proxmux_ui.cluster_name,
-                proxmux_ui.cluster_url,
-                proxmux_ui.cluster_user,
-                proxmux_ui.cluster_password,
-                proxmux_ui.cluster_cert_file,
-                proxmux_ui.cluster_totp,
-                proxmux_ui.cluster_failover,
-                proxmux_ui.cluster_insecure,
-                proxmux_ui.proxmux_status,
-                proxmux_ui.inventory,
-                proxmux_ui.inventory_search,
-                proxmux_ui.selected_inventory,
-                proxmux_ui.favorites_only,
-                proxmux_ui.http_proxy,
-            )
-            .into_element(),
+            SideView::Proxmux => ScrollView::new()
+                .height(Size::flex(1.))
+                .child(proxmux_panel(
+                    proxmux_ui.proxmux,
+                    proxmux_ui.adding_cluster,
+                    proxmux_ui.editing_cluster_id,
+                    proxmux_ui.confirming_remove,
+                    proxmux_ui.cluster_name,
+                    proxmux_ui.cluster_url,
+                    proxmux_ui.cluster_user,
+                    proxmux_ui.cluster_password,
+                    proxmux_ui.cluster_cert_file,
+                    proxmux_ui.cluster_totp,
+                    proxmux_ui.cluster_failover,
+                    proxmux_ui.cluster_insecure,
+                    proxmux_ui.proxmux_status,
+                    proxmux_ui.inventory,
+                    proxmux_ui.inventory_search,
+                    proxmux_ui.selected_inventory,
+                    proxmux_ui.favorites_only,
+                    proxmux_ui.http_proxy,
+                    proxmux_ui.pending_guest_power,
+                ))
+                .into_element(),
             SideView::HetznerCloud => hetzner_panel(
                 hetzner_state,
                 adding_project,
@@ -837,6 +842,7 @@ fn proxmux_panel(
     mut selected_inventory: State<Option<String>>,
     mut favorites_only: State<bool>,
     http_proxy: State<String>,
+    mut pending_guest_power: State<Option<(String, String, u64, String)>>,
 ) -> impl IntoElement {
     let state = proxmux.read().clone();
     let adding = *adding_cluster.read();
@@ -1159,6 +1165,101 @@ fn proxmux_panel(
             );
         }
         if let Some(key) = selected.clone() {
+            if let Some(item) = items.iter().find(|item| item.key == key) {
+                if !item.template && item.guest_type == "qemu" && item.status == "running" {
+                    let node = item.node.clone();
+                    let vmid = item.vmid;
+                    panel = panel.child(
+                        Button::new()
+                            .flat()
+                            .on_press(move |_| {
+                                let current = proxmux.read().clone();
+                                let Some(id) = current.active_cluster_id.clone() else {
+                                    return;
+                                };
+                                let Some(cluster) =
+                                    current.clusters.iter().find(|cluster| cluster.id == id)
+                                else {
+                                    return;
+                                };
+                                match guest_power(
+                                    cluster,
+                                    &current.http_proxy_url,
+                                    &node,
+                                    "qemu",
+                                    vmid,
+                                    "shutdown",
+                                ) {
+                                    Ok(()) => proxmux_status
+                                        .set("The guest is shutting down.".to_string()),
+                                    Err(err) => proxmux_status.set(err.message),
+                                }
+                            })
+                            .child(label().text("Shutdown").color(TEXT).font_size(13.)),
+                    );
+                    let stop_node = item.node.clone();
+                    panel = panel.child(
+                        Button::new()
+                            .flat()
+                            .on_press(move |_| {
+                                pending_guest_power.set(Some((
+                                    stop_node.clone(),
+                                    "qemu".to_string(),
+                                    vmid,
+                                    "stop".to_string(),
+                                )));
+                            })
+                            .child(label().text("Stop guest").color(TEXT).font_size(13.)),
+                    );
+                }
+            }
+            if let Some((node, guest_type, vmid, action)) = pending_guest_power.read().clone() {
+                if action == "stop" {
+                    panel = panel
+                        .child(label().text("Stop this guest?").color(TEXT).font_size(14.))
+                        .child(
+                            Button::new()
+                                .flat()
+                                .on_press(move |_| pending_guest_power.set(None))
+                                .child(
+                                    label()
+                                        .text("Keep guest running")
+                                        .color(TEXT)
+                                        .font_size(13.),
+                                ),
+                        )
+                        .child(
+                            Button::new()
+                                .flat()
+                                .on_press(move |_| {
+                                    let current = proxmux.read().clone();
+                                    let Some(id) = current.active_cluster_id.clone() else {
+                                        return;
+                                    };
+                                    let Some(cluster) =
+                                        current.clusters.iter().find(|cluster| cluster.id == id)
+                                    else {
+                                        return;
+                                    };
+                                    match guest_power(
+                                        cluster,
+                                        &current.http_proxy_url,
+                                        &node,
+                                        &guest_type,
+                                        vmid,
+                                        "stop",
+                                    ) {
+                                        Ok(()) => {
+                                            proxmux_status.set("The guest is stopping.".to_string())
+                                        }
+                                        Err(err) => proxmux_status.set(err.message),
+                                    }
+                                    pending_guest_power.set(None);
+                                })
+                                .child(label().text("Confirm stop").color(TEXT).font_size(13.)),
+                        );
+                }
+            }
             let already = active_favorites.iter().any(|favorite| favorite == &key);
             panel = panel.child(
                 Button::new()

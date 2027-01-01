@@ -77,6 +77,10 @@ pub struct InventoryItem {
     pub key: String,
     pub kind: String,
     pub name: String,
+    pub node: String,
+    pub vmid: u64,
+    pub guest_type: String,
+    pub status: String,
     pub template: bool,
     pub uptime: u64,
     pub cpu: f64,
@@ -95,7 +99,16 @@ fn cluster_bases(cluster: &StoredCluster) -> Vec<String> {
     bases
 }
 
+struct ClusterAuth {
+    ticket: String,
+    csrf: String,
+}
+
 fn ticket_for(client: &Client, cluster: &StoredCluster, base: &str) -> Result<String, ConnectError> {
+    Ok(auth_for(client, cluster, base)?.ticket)
+}
+
+fn auth_for(client: &Client, cluster: &StoredCluster, base: &str) -> Result<ClusterAuth, ConnectError> {
     let ticket_url = format!("{base}/api2/json/access/ticket");
     let mut form = vec![
         ("username", cluster.user.as_str()),
@@ -128,7 +141,12 @@ fn ticket_for(client: &Client, cluster: &StoredCluster, base: &str) -> Result<St
             message: "This cluster did not connect.".to_string(),
         });
     }
-    Ok(ticket)
+    let csrf = body
+        .pointer("/data/CSRFPreventionToken")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    Ok(ClusterAuth { ticket, csrf })
 }
 
 fn fetch_inventory_from(
@@ -163,49 +181,69 @@ fn fetch_inventory_from(
             .map(|v| v.as_bool().unwrap_or(false) || v.as_i64().unwrap_or(0) != 0 || v.as_u64().unwrap_or(0) != 0)
             .unwrap_or(false);
         let item = match kind {
-            "node" => InventoryItem {
-                key: format!(
-                    "node:{}",
-                    row.get("node").and_then(|v| v.as_str()).unwrap_or("node")
-                ),
-                kind: "Node".to_string(),
-                name: row
+            "node" => {
+                let node = row
                     .get("node")
                     .and_then(|v| v.as_str())
                     .unwrap_or("node")
-                    .to_string(),
-                template: false,
-                uptime: row.get("uptime").and_then(|v| v.as_u64()).unwrap_or(0),
-                cpu: row.get("cpu").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                mem: row.get("mem").and_then(|v| v.as_u64()).unwrap_or(0),
-                maxmem: row.get("maxmem").and_then(|v| v.as_u64()).unwrap_or(0),
-            },
-            "qemu" | "lxc" => InventoryItem {
-                key: format!(
-                    "{}:{}",
-                    kind,
-                    row.get("vmid")
-                        .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n as u64)))
-                        .unwrap_or(0)
-                ),
-                kind: if template {
-                    "Template".to_string()
-                } else if kind == "lxc" {
-                    "LXC".to_string()
-                } else {
-                    "VM".to_string()
-                },
-                name: row
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("guest")
-                    .to_string(),
-                template,
-                uptime: row.get("uptime").and_then(|v| v.as_u64()).unwrap_or(0),
-                cpu: row.get("cpu").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                mem: row.get("mem").and_then(|v| v.as_u64()).unwrap_or(0),
-                maxmem: row.get("maxmem").and_then(|v| v.as_u64()).unwrap_or(0),
-            },
+                    .to_string();
+                InventoryItem {
+                    key: format!("node:{node}"),
+                    kind: "Node".to_string(),
+                    name: node.clone(),
+                    node,
+                    vmid: 0,
+                    guest_type: String::new(),
+                    status: row
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    template: false,
+                    uptime: row.get("uptime").and_then(|v| v.as_u64()).unwrap_or(0),
+                    cpu: row.get("cpu").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    mem: row.get("mem").and_then(|v| v.as_u64()).unwrap_or(0),
+                    maxmem: row.get("maxmem").and_then(|v| v.as_u64()).unwrap_or(0),
+                }
+            }
+            "qemu" | "lxc" => {
+                let vmid = row
+                    .get("vmid")
+                    .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n as u64)))
+                    .unwrap_or(0);
+                InventoryItem {
+                    key: format!("{kind}:{vmid}"),
+                    kind: if template {
+                        "Template".to_string()
+                    } else if kind == "lxc" {
+                        "LXC".to_string()
+                    } else {
+                        "VM".to_string()
+                    },
+                    name: row
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("guest")
+                        .to_string(),
+                    node: row
+                        .get("node")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    vmid,
+                    guest_type: kind.to_string(),
+                    status: row
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    template,
+                    uptime: row.get("uptime").and_then(|v| v.as_u64()).unwrap_or(0),
+                    cpu: row.get("cpu").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    mem: row.get("mem").and_then(|v| v.as_u64()).unwrap_or(0),
+                    maxmem: row.get("maxmem").and_then(|v| v.as_u64()).unwrap_or(0),
+                }
+            }
             _ => continue,
         };
         items.push(item);
@@ -271,4 +309,56 @@ pub fn test_connection(cluster: &StoredCluster, http_proxy_url: &str) -> Result<
         }
     }
     Err(last)
+}
+
+pub fn guest_power(
+    cluster: &StoredCluster,
+    http_proxy_url: &str,
+    node: &str,
+    guest_type: &str,
+    vmid: u64,
+    action: &str,
+) -> Result<(), ConnectError> {
+    if cluster.password.trim().is_empty() {
+        return Err(ConnectError {
+            message: "Sign in again. This cluster has no password.".to_string(),
+        });
+    }
+    let client = http_client(cluster, http_proxy_url)?;
+    let mut last = ConnectError {
+        message: "The guest power action failed.".to_string(),
+    };
+    for base in cluster_bases(cluster) {
+        match guest_power_at(&client, cluster, &base, node, guest_type, vmid, action) {
+            Ok(()) => return Ok(()),
+            Err(err) => last = err,
+        }
+    }
+    Err(last)
+}
+
+fn guest_power_at(
+    client: &Client,
+    cluster: &StoredCluster,
+    base: &str,
+    node: &str,
+    guest_type: &str,
+    vmid: u64,
+    action: &str,
+) -> Result<(), ConnectError> {
+    let auth = auth_for(client, cluster, base)?;
+    let response = client
+        .post(format!(
+            "{base}/api2/json/nodes/{node}/{guest_type}/{vmid}/status/{action}"
+        ))
+        .header("Cookie", format!("PVEAuthCookie={}", auth.ticket))
+        .header("CSRFPreventionToken", auth.csrf)
+        .send()
+        .map_err(|err| fail_connect(cluster, err))?;
+    if !response.status().is_success() {
+        return Err(ConnectError {
+            message: "The guest power action failed.".to_string(),
+        });
+    }
+    Ok(())
 }
