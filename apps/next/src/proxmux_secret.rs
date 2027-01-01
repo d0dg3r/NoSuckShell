@@ -21,9 +21,6 @@ pub fn master_key(next_dir: &Path) -> Option<String> {
             return Some(trimmed);
         }
     }
-    if let Some(secret) = read_key_file(&next_dir.join("master.key")) {
-        return Some(secret);
-    }
     if let Some(secret) = read_key_file(&next_dir.join("nosuckshell.master.key")) {
         return Some(secret);
     }

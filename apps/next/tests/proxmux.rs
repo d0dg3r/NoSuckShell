@@ -1115,6 +1115,141 @@ fn a_password_is_encrypted_when_a_master_key_is_present() {
 }
 
 #[test]
+fn a_password_is_encrypted_with_the_chosen_ssh_directory_master_key() {
+    let standin = ClusterStandIn::start();
+    let home = IsolatedHome::new();
+    let chosen = home.path().join("chosen-ssh");
+    fs::create_dir_all(&chosen).expect("chosen ssh directory");
+    let key_path = chosen.join("nosuckshell.master.key");
+    let key_bytes = b"stand-in-master\n";
+    fs::write(&key_path, key_bytes).expect("chosen ssh directory master key");
+    let old_dir = home.data_home().join("NoSuckShell");
+    fs::create_dir_all(&old_dir).expect("old app directory");
+    let choice = old_dir.join("ssh-path.json");
+    let choice_text = format!(
+        "{{\"sshDirOverride\":\"{}\"}}",
+        chosen.to_str().expect("chosen path")
+    );
+    fs::write(&choice, &choice_text).expect("ssh directory choice");
+    let cert_path = home.path().join("cluster.pem");
+    fs::write(&cert_path, &standin.cert_pem).expect("write stand-in pem");
+    let next_dir = home.next_dir();
+    let default_ssh_key = home.path().join(".ssh/nosuckshell.master.key");
+
+    let app = start_app(home);
+    let pid = app.child.id();
+    wait_for_window(pid);
+    raise_window(pid);
+    open_proxmux(pid);
+    click_text(pid, "addcluster");
+    let form_open = wait_until(Duration::from_secs(3), || {
+        visible_text(pid).contains("clustername")
+    });
+    assert!(form_open, "Add cluster shows the cluster form");
+    click_text(pid, "clustername");
+    type_text("Lab cluster");
+    click_text(pid, "clusterurl");
+    type_text(&standin.url);
+    click_text(pid, "clusteruser");
+    type_text("root@pam");
+    click_text(pid, "clusterpassword");
+    type_text("stand-in-secret");
+    click_text(pid, "certificatefile");
+    type_text(cert_path.to_str().unwrap());
+    click_text(pid, "save");
+    let saved = wait_until(Duration::from_secs(4), || {
+        visible_text(pid).contains("labcluster")
+    });
+    assert!(saved, "the cluster is saved, got: {}", visible_text(pid));
+    let stored = fs::read_to_string(next_dir.join("proxmux.json")).unwrap_or_default();
+    assert!(
+        !stored.contains("stand-in-secret"),
+        "a password is encrypted when the chosen SSH directory master key is present"
+    );
+    assert_eq!(
+        fs::read(&key_path).unwrap(),
+        key_bytes,
+        "reading the chosen SSH directory master key leaves that file unchanged"
+    );
+    assert_eq!(
+        fs::read_to_string(&choice).unwrap(),
+        choice_text,
+        "the old SSH directory choice stays unchanged"
+    );
+    assert!(
+        !next_dir.join("nosuckshell.master.key").exists() && !next_dir.join("master.key").exists(),
+        "saving a password does not copy or invent a master key in the new app directory"
+    );
+    assert!(
+        !default_ssh_key.exists(),
+        "the default SSH directory does not gain a master key"
+    );
+    click_text(pid, "testconnection");
+    let connected = wait_until(Duration::from_secs(6), || {
+        visible_text(pid).contains("connectionsucceeded")
+    });
+    assert!(
+        connected,
+        "a password encrypted with the chosen SSH directory key still signs in, got: {}",
+        visible_text(pid)
+    );
+}
+
+#[test]
+fn a_next_directory_master_key_file_does_not_supply_the_master_key() {
+    let standin = ClusterStandIn::start();
+    let home = IsolatedHome::new();
+    let next_dir = home.next_dir();
+    fs::create_dir_all(&next_dir).expect("next dir");
+    let key_path = next_dir.join("master.key");
+    let key_bytes = b"stand-in-master\n";
+    fs::write(&key_path, key_bytes).expect("next directory master.key");
+    let cert_path = home.path().join("cluster.pem");
+    fs::write(&cert_path, &standin.cert_pem).expect("write stand-in pem");
+
+    let app = start_app(home);
+    let pid = app.child.id();
+    wait_for_window(pid);
+    raise_window(pid);
+    open_proxmux(pid);
+    click_text(pid, "addcluster");
+    let form_open = wait_until(Duration::from_secs(3), || {
+        visible_text(pid).contains("clustername")
+    });
+    assert!(form_open, "Add cluster shows the cluster form");
+    click_text(pid, "clustername");
+    type_text("Lab cluster");
+    click_text(pid, "clusterurl");
+    type_text(&standin.url);
+    click_text(pid, "clusteruser");
+    type_text("root@pam");
+    click_text(pid, "clusterpassword");
+    type_text("stand-in-secret");
+    click_text(pid, "certificatefile");
+    type_text(cert_path.to_str().unwrap());
+    click_text(pid, "save");
+    let saved = wait_until(Duration::from_secs(4), || {
+        visible_text(pid).contains("labcluster")
+    });
+    assert!(saved, "the cluster is saved, got: {}", visible_text(pid));
+    let stored = fs::read_to_string(next_dir.join("proxmux.json")).unwrap_or_default();
+    assert!(
+        stored.contains("stand-in-secret"),
+        "master.key in the new app directory is not a master key, so the previous protection stays"
+    );
+    assert_eq!(
+        fs::read(&key_path).unwrap(),
+        key_bytes,
+        "a master.key file is left unchanged"
+    );
+    assert!(
+        !next_dir.join("nosuckshell.master.key").exists()
+            && !app.home.path().join(".ssh/nosuckshell.master.key").exists(),
+        "the app does not copy or invent nosuckshell.master.key"
+    );
+}
+
+#[test]
 fn a_missing_password_requires_signing_in_again() {
     let standin = ClusterStandIn::start();
     let home = IsolatedHome::new();
