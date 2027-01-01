@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+# Stand-in for hyprctl: answers the calls of the GUI tests from headless sway.
+import json,re,subprocess,sys
+def sway(*a): 
+    r=subprocess.run(["swaymsg",*a],capture_output=True,text=True); return r
+def wins():
+    out=[]
+    def walk(n):
+        if n.get("pid") and n["type"] in("con","floating_con"):
+            r=n["rect"]; w=n.get("window_rect",{}); 
+            out.append(dict(pid=n["pid"],title=n["name"],stableId=str(n["id"]),address=hex(n["id"]),at=[r["x"],r["y"]],size=[r["width"],r["height"]],floating=n["type"]=="floating_con",focused=n["focused"],visible=n.get("visible")))
+        for k in n.get("nodes",[])+n.get("floating_nodes",[]): walk(k)
+    walk(json.loads(sway("-t","get_tree","-r").stdout)); return out
+a=sys.argv[1:]
+if a[:1]==["clients"]: print(json.dumps(wins())); sys.exit()
+if a[:1]==["dispatch"]:
+    d=" ".join(a[1:]); m=re.search(r"address:0x([0-9a-f]+)",d); sel=f"[con_id={int(m[1],16)}] " if m else ""
+    xy=[int(float(v)) for v in re.findall(r"[xy] = (-?[\d.]+)",d)]
+    if "dsp.focus" in d: c=sel+"focus"
+    elif "window.close" in d: c=sel+"kill"
+    elif "window.float" in d: c="floating enable"
+    elif "window.resize" in d: c=f"resize set width {xy[0]} px height {xy[1]} px"
+    elif "window.move" in d: c=f"move absolute position {xy[0]} {xy[1]}"
+    elif "cursor.move" in d: c=f"seat - cursor set {xy[0]} {xy[1]}"
+    else: print("unsupported hyprctl call:",d,file=sys.stderr); sys.exit(9)
+    r=sway("--",c); print("ok"); sys.exit(r.returncode)
+print("unsupported hyprctl call:",a,file=sys.stderr); sys.exit(9)
