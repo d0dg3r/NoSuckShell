@@ -304,43 +304,17 @@ fn ssh_option_path(path: &Path) -> String {
     }
 }
 
-fn host_key_policy(ssh_dir: &Path, alias: &str) -> &'static str {
-    let path = metadata_path(ssh_dir);
-    let Ok(raw) = fs::read_to_string(path) else {
+fn host_key_policy(_ssh_dir: &Path, alias: &str) -> &'static str {
+    let Some(data) = dirs::data_local_dir() else {
         return "ask";
     };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    let Ok(store) = crate::metadata::load_metadata(&data.join("NoSuckShell Next")) else {
         return "ask";
     };
-    let Some(host) = value.get("hosts").and_then(|hosts| hosts.get(alias)) else {
-        return "ask";
-    };
-    match host
-        .get("strictHostKeyPolicy")
-        .and_then(|policy| policy.as_str())
-    {
-        Some("accept-new") => "accept-new",
-        Some("no") => "ask",
-        Some("ask") => "ask",
-        _ if host
-            .get("trustHostDefault")
-            .and_then(|flag| flag.as_bool())
-            == Some(true) =>
-        {
-            "accept-new"
-        }
-        _ => "ask",
+    match store.host(alias).host_key_policy {
+        crate::metadata::HostKeyPolicy::AcceptNew => "accept-new",
+        crate::metadata::HostKeyPolicy::Ask => "ask",
     }
-}
-
-fn metadata_path(ssh_dir: &Path) -> PathBuf {
-    if let Some(data) = dirs::data_local_dir() {
-        let next = data.join("NoSuckShell Next").join("nosuckshell.metadata.json");
-        if next.is_file() {
-            return next;
-        }
-    }
-    ssh_dir.join("nosuckshell.metadata.json")
 }
 
 pub fn host_key_question_waiting(transcript: &str) -> bool {
