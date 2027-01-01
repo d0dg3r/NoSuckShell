@@ -383,7 +383,7 @@ impl ThrowawaySshd {
         let script = dir.join("session.sh");
         fs::write(
             &script,
-            "#!/bin/sh\nprintf 'REMOTEOPEN\\n'\nwhile IFS= read -r line; do\n  case \"$line\" in\n    size) printf 'SIZE:%s\\n' \"$(stty size)\" ;;\n    *) printf 'SESSIONGOT:%s\\n' \"$line\" ;;\n  esac\ndone\n",
+            "#!/bin/sh\nprintf 'REMOTEOPEN\\n'\nwhile IFS= read -r line; do\n  case \"$line\" in\n    size) stty size > \"$(dirname \"$0\")/size\" ;;\n    *) printf 'SESSIONGOT:%s\\n' \"$line\" ;;\n  esac\ndone\n",
         )
         .expect("session script");
         let mut permissions = fs::metadata(&script).expect("script metadata").permissions();
@@ -871,17 +871,9 @@ fn resize_window(pid: u32, width: i64, height: i64) {
     assert!(resized, "window size becomes {width}x{height}");
 }
 
-fn reported_size(pid: u32) -> Option<(u32, u32)> {
-    let text = window_text(pid);
-    let marker = text.to_uppercase();
-    let (index, width) = marker
-        .rfind("SIZE:")
-        .map(|index| (index, 5))
-        .or_else(|| marker.rfind("IZE:").map(|index| (index, 4)))?;
-    let rest = &text[index + width..];
-    let mut numbers = rest
-        .split(|ch: char| !ch.is_ascii_digit())
-        .filter(|part| !part.is_empty());
+fn reported_size(report: &Path) -> Option<(u32, u32)> {
+    let text = fs::read_to_string(report).ok()?;
+    let mut numbers = text.split_whitespace();
     let rows = numbers.next()?.parse().ok()?;
     let cols = numbers.next()?.parse().ok()?;
     Some((rows, cols))
@@ -895,6 +887,7 @@ fn the_session_view_follows_the_pane_size() {
     sshd.trust(&chosen.join("known_hosts"), "127.0.0.1");
     sshd.trust(&chosen.join("known_hosts"), "harbor");
 
+    let report = home.path().join("sshd/size");
     let app = start_app(home);
     let pid = app.child.id();
     wait_for_text(pid, "harbor");
@@ -903,7 +896,7 @@ fn the_session_view_follows_the_pane_size() {
     type_session_line(pid, "size");
     let mut first = None;
     let saw_first = wait_until(Duration::from_secs(8), || {
-        first = reported_size(pid);
+        first = reported_size(&report);
         first.is_some()
     });
     assert!(saw_first, "the remote reports the session size");
@@ -915,7 +908,7 @@ fn the_session_view_follows_the_pane_size() {
     type_session_line(pid, "size");
     let mut second = None;
     let changed = wait_until(Duration::from_secs(8), || {
-        second = reported_size(pid);
+        second = reported_size(&report);
         second.is_some_and(|size| size != (rows, cols))
     });
     assert!(
