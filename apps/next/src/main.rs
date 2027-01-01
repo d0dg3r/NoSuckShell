@@ -1,7 +1,10 @@
+mod hosts;
+
 use std::fs;
 use std::path::PathBuf;
 
 use freya::prelude::*;
+use hosts::{load_host_list, HostList};
 
 const GROUND: (u8, u8, u8) = (14, 18, 24);
 const SIDE: (u8, u8, u8) = (18, 24, 32);
@@ -28,10 +31,12 @@ fn main() {
         Ok(()) => None,
         Err(_) => Some("The NoSuckShell Next data directory could not be created.".to_string()),
     };
+    let host_list = load_host_list();
 
     launch(
         LaunchConfig::new()
             .with_global_context(StartupError(error))
+            .with_global_context(host_list)
             .with_window(
                 WindowConfig::new(app)
                     .with_title("NoSuckShell Next")
@@ -70,6 +75,8 @@ fn app() -> impl IntoElement {
     };
 
     let startup = GlobalContexts::get().get_context::<StartupError>();
+    let hosts = GlobalContexts::get().get_context::<HostList>();
+    let error = startup.0.or(hosts.error);
 
     rect()
         .expanded()
@@ -82,7 +89,7 @@ fn app() -> impl IntoElement {
                 .height(Size::flex(1.))
                 .child(body),
         )
-        .child(error_bar(startup.0))
+        .child(error_bar(error))
 }
 
 fn error_bar(message: Option<String>) -> impl IntoElement {
@@ -162,6 +169,57 @@ fn side_panel() -> impl IntoElement {
                 .padding(Gaps::new_all(10.))
                 .child(label().text("Hosts").color(MUTED).font_size(12.)),
         )
+        .child(host_rows())
+}
+
+fn host_rows() -> impl IntoElement {
+    let list = GlobalContexts::get().get_context::<HostList>();
+    let mut rows = rect()
+        .width(Size::fill())
+        .padding(Gaps::new(0., 10., 8., 10.))
+        .a11y_role(AccessibilityRole::List)
+        .a11y_alt("Host list");
+    for host in &list.hosts {
+        let user = if host.user.is_empty() {
+            "—".to_string()
+        } else {
+            host.user.clone()
+        };
+        let favorite_state = if host.favorite {
+            "favorite"
+        } else {
+            "not a favorite"
+        };
+        let row_label = format!(
+            "{}, user {}, last use {}, {}",
+            host.alias, user, host.last_use, favorite_state
+        );
+        rows = rows.child(
+            rect()
+                .width(Size::fill())
+                .padding(Gaps::new(6., 0., 8., 0.))
+                .a11y_role(AccessibilityRole::ListItem)
+                .a11y_alt(row_label)
+                .a11y_focusable(true)
+                .child(label().text(host.alias.clone()).color(TEXT).font_size(14.))
+                .child(label().text(user).color(MUTED).font_size(12.))
+                .child(
+                    label()
+                        .text(format!("Last use {}", host.last_use))
+                        .color(MUTED)
+                        .font_size(12.),
+                )
+                .child(
+                    Button::new().flat().child(
+                        label()
+                            .text("Favorite")
+                            .color(if host.favorite { ACCENT } else { MUTED })
+                            .font_size(12.),
+                    ),
+                ),
+        );
+    }
+    rows
 }
 
 fn split_workspace() -> impl IntoElement {
