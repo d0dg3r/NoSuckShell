@@ -27,9 +27,11 @@ use views::{
 
 mod proxmux_api;
 mod proxmux_secret;
+mod proxmux_spice;
 mod proxmux_store;
 
 use proxmux_api::{fetch_inventory, test_connection, InventoryItem};
+use proxmux_spice::{guest_is_spice_capable, open_spice_console, remove_leftover_spice_files};
 use proxmux_store::{load as load_proxmux, new_cluster_id, save as save_proxmux, ProxmuxFile, StoredCluster};
 
 
@@ -166,6 +168,7 @@ struct ProxmuxUi {
     selected_inventory: State<Option<String>>,
     favorites_only: State<bool>,
     http_proxy: State<String>,
+    spice_ready: State<Option<String>>,
 }
 
 fn main() {
@@ -180,6 +183,9 @@ fn main() {
         Ok(()) => None,
         Err(_) => Some("The NoSuckShell Next data directory could not be created.".to_string()),
     };
+    if error.is_none() {
+        remove_leftover_spice_files(&dir);
+    }
     let host_list = load_host_list();
     let (metadata, metadata_error, metadata_writable) = if error.is_some() {
         (HostMetadataStore::default(), None, false)
@@ -278,6 +284,7 @@ fn app() -> impl IntoElement {
         selected_inventory: use_state(|| None::<String>),
         favorites_only: use_state(|| false),
         http_proxy: use_state(|| load_proxmux(&next_data_dir()).http_proxy_url),
+        spice_ready: use_state(|| None::<String>),
     };
     let pending_power = use_state(|| None::<(String, String)>);
     let state = WindowState {
@@ -645,6 +652,7 @@ fn side_panel(
                 proxmux_ui.selected_inventory,
                 proxmux_ui.favorites_only,
                 proxmux_ui.http_proxy,
+                proxmux_ui.spice_ready,
             )
             .into_element(),
             SideView::HetznerCloud => hetzner_panel(
@@ -837,6 +845,7 @@ fn proxmux_panel(
     mut selected_inventory: State<Option<String>>,
     mut favorites_only: State<bool>,
     http_proxy: State<String>,
+    mut spice_ready: State<Option<String>>,
 ) -> impl IntoElement {
     let state = proxmux.read().clone();
     let adding = *adding_cluster.read();
@@ -848,6 +857,7 @@ fn proxmux_panel(
     let search = inventory_search.read().clone();
     let selected = selected_inventory.read().clone();
     let only_favorites = *favorites_only.read();
+    let spice_guest = spice_ready.read().clone();
     let mut panel = rect()
         .width(Size::fill())
         .padding(Gaps::new_all(10.))
@@ -1122,6 +1132,7 @@ fn proxmux_panel(
                 continue;
             }
             let item_key = item.key.clone();
+            let probe_item = item.clone();
             let chosen = selected.as_deref() == Some(item.key.as_str());
             let guest = !item.template && (item.kind == "VM" || item.kind == "LXC");
             let metrics = if guest {
@@ -1137,7 +1148,24 @@ fn proxmux_panel(
             panel = panel.child(
                 Button::new()
                     .flat()
-                    .on_press(move |_| selected_inventory.set(Some(item_key.clone())))
+                    .on_press(move |_| {
+                        selected_inventory.set(Some(item_key.clone()));
+                        let current = proxmux.read().clone();
+                        let Some(id) = current.active_cluster_id.clone() else {
+                            spice_ready.set(None);
+                            return;
+                        };
+                        let Some(cluster) = current.clusters.iter().find(|cluster| cluster.id == id)
+                        else {
+                            spice_ready.set(None);
+                            return;
+                        };
+                        if guest_is_spice_capable(cluster, &current.http_proxy_url, &probe_item) {
+                            spice_ready.set(Some(item_key.clone()));
+                        } else {
+                            spice_ready.set(None);
+                        }
+                    })
                     .child(
                         rect()
                             .child(
@@ -1159,6 +1187,37 @@ fn proxmux_panel(
             );
         }
         if let Some(key) = selected.clone() {
+            if spice_guest.as_deref() == Some(key.as_str()) {
+                let spice_item = items.iter().find(|item| item.key == key).cloned();
+                panel = panel.child(
+                    Button::new()
+                        .flat()
+                        .on_press(move |_| {
+                            let Some(item) = spice_item.clone() else {
+                                return;
+                            };
+                            let current = proxmux.read().clone();
+                            let Some(id) = current.active_cluster_id.clone() else {
+                                return;
+                            };
+                            let Some(cluster) =
+                                current.clusters.iter().find(|cluster| cluster.id == id)
+                            else {
+                                return;
+                            };
+                            match open_spice_console(
+                                &next_data_dir(),
+                                cluster,
+                                &current.http_proxy_url,
+                                &item,
+                            ) {
+                                Ok(()) => proxmux_status.set(String::new()),
+                                Err(message) => proxmux_status.set(message),
+                            }
+                        })
+                        .child(label().text("SPICE").color(TEXT).font_size(13.)),
+                );
+            }
             let already = active_favorites.iter().any(|favorite| favorite == &key);
             panel = panel.child(
                 Button::new()

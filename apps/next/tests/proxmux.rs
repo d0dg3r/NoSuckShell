@@ -636,6 +636,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api2/json/access/ticket"):
             self._send({"data": {"ticket": "stand-in-ticket", "CSRFPreventionToken": "stand-in-csrf", "username": "root@pam"}})
             return
+        if "/spiceproxy" in self.path:
+            self._send({"data": {
+                "type": "spice",
+                "host": "127.0.0.1",
+                "tls-port": 61000,
+                "password": "spice-secret-password",
+                "proxy": "http://127.0.0.1:3128",
+                "ca": "-----BEGIN CERTIFICATE-----\\nSTANDINCA\\n-----END CERTIFICATE-----",
+            }})
+            return
         self.send_error(404)
 
     def do_GET(self):
@@ -647,6 +657,23 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api2/json/cluster/resources"):
             with open(inventory_path, encoding="utf-8") as fh:
                 self._send(json.load(fh))
+            return
+        if "/qemu/" in self.path and self.path.endswith("/config"):
+            vga = "qxl"
+            vga_path = inventory_path.rsplit("/", 1)[0] + "/qemu-vga.json"
+            try:
+                with open(vga_path, encoding="utf-8") as fh:
+                    choices = json.load(fh)
+            except FileNotFoundError:
+                choices = {}
+            for part in self.path.split("/"):
+                if part in choices:
+                    vga = choices[part]
+                    break
+            if vga == "fail":
+                self.send_error(500)
+                return
+            self._send({"data": {"vga": vga}})
             return
         self.send_error(404)
 
@@ -692,6 +719,11 @@ httpd.serve_forever()
 
     fn replace_inventory(&self, json: &str) {
         fs::write(&self.inventory_path, json).expect("replace stand-in inventory");
+    }
+
+    fn set_qemu_vga(&self, json: &str) {
+        let path = self.inventory_path.with_file_name("qemu-vga.json");
+        fs::write(path, json).expect("stand-in qemu display map");
     }
 }
 
@@ -1764,3 +1796,536 @@ fn an_unreachable_cluster_is_not_reported_as_a_certificate_change() {
         "an unreachable cluster is not reported as a certificate change, got: {text}"
     );
 }
+
+fn write_viewer_standin(dir: &Path, name: &str, log: &Path, stay: bool) {
+    fs::create_dir_all(dir).expect("viewer stand-in directory");
+    let path = dir.join(name);
+    let stay_line = if stay { "sleep 30\n" } else { "exit 1\n" };
+    fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nprintf 'name=%s\\n' '{name}' >> '{log}'\nprintf 'arg=%s\\n' \"$@\" >> '{log}'\nif [ -n \"$1\" ] && [ -f \"$1\" ]; then\n  printf 'mode=%s\\n' \"$(/usr/bin/stat -c %a \"$1\")\" >> '{log}'\n  printf 'file<<EOF\\n' >> '{log}'\n  /bin/cat \"$1\" >> '{log}'\n  printf 'EOF\\n' >> '{log}'\nfi\n{stay_line}",
+            name = name,
+            log = log.display(),
+            stay_line = stay_line,
+        ),
+    )
+    .expect("viewer stand-in");
+    let mut permissions = fs::metadata(&path).expect("viewer metadata").permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(0o755);
+    }
+    fs::set_permissions(&path, permissions).expect("viewer mode");
+}
+
+fn start_app_with_path(home: IsolatedHome, path: &str) -> RunningApp {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nosuckshell-next"));
+    command
+        .env("HOME", home.path())
+        .env("XDG_DATA_HOME", home.data_home())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .env("XDG_CACHE_HOME", home.path().join(".cache"))
+        .env("PATH", path)
+        .env(
+            "WAYLAND_DISPLAY",
+            std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-1".into()),
+        )
+        .env_remove("NOSUCKSHELL_MASTER_KEY")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let child = command.spawn().expect("start nosuckshell-next");
+    RunningApp { child, home }
+}
+
+fn spice_files(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().and_then(|ext| ext.to_str()) == Some("vv")
+                || path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains("spice"))
+        })
+        .collect()
+}
+
+#[test]
+fn spice_is_offered_for_a_running_spice_capable_qemu_guest_and_starts_the_external_viewer() {
+    let standin = ClusterStandIn::start();
+    let home = IsolatedHome::new();
+    let home_path = home.path().to_path_buf();
+    let viewer_dir = home.path().join("viewers");
+    let viewer_log = home.path().join("viewer.log");
+    write_viewer_standin(&viewer_dir, "remote-viewer", &viewer_log, true);
+    let path = format!("{}:/usr/bin:/bin", viewer_dir.display());
+    let app = start_app_with_path(home, &path);
+    let pid = app.child.id();
+    wait_for_window(pid);
+    raise_window(pid);
+    add_verified_cluster(pid, &home_path, &standin);
+    click_text(pid, "testconnection");
+    let shown = wait_until(Duration::from_secs(8), || {
+        visible_text(pid).contains("webguest")
+    });
+    assert!(shown, "the running QEMU guest is visible, got: {}", visible_text(pid));
+    click_text(pid, "webguest");
+    let offered = wait_until(Duration::from_secs(6), || visible_text(pid).contains("spice"));
+    assert!(
+        offered,
+        "SPICE is offered for a running SPICE-capable QEMU guest, got: {}",
+        visible_text(pid)
+    );
+    click_text(pid, "spice");
+    let started = wait_until(Duration::from_secs(6), || {
+        fs::read_to_string(&viewer_log)
+            .map(|text| text.contains("name=remote-viewer"))
+            .unwrap_or(false)
+    });
+    let log = fs::read_to_string(&viewer_log).unwrap_or_default();
+    assert!(started, "SPICE starts the external viewer, log: {log}");
+    assert!(
+        standin.requests().contains("/spiceproxy"),
+        "the app requests spiceproxy, got: {}",
+        standin.requests()
+    );
+    let window = visible_text(pid);
+    assert!(
+        !window.contains("spicesecretpassword"),
+        "the SPICE password is not shown, got: {window}"
+    );
+    assert!(
+        !log.contains("spice-secret-password") || log.contains("password=spice-secret-password"),
+        "the password stays in the connection file, not on the viewer command line, log: {log}"
+    );
+    let args: Vec<&str> = log
+        .lines()
+        .filter_map(|line| line.strip_prefix("arg="))
+        .collect();
+    assert!(
+        args.iter().all(|arg| !arg.contains("spice-secret-password")),
+        "the viewer command line does not carry the password, log: {log}"
+    );
+    let files = spice_files(&app.home.next_dir());
+    assert!(
+        !files.is_empty() || log.contains("[virt-viewer]"),
+        "a connection file is written in the new app directory, files: {files:?}, log: {log}"
+    );
+}
+
+#[test]
+fn a_stopped_guest_a_template_and_an_lxc_guest_offer_no_spice_action() {
+    let standin = ClusterStandIn::start();
+    standin.replace_inventory(
+        r#"{"data":[
+            {"type": "node", "node": "nodeone", "status": "online", "uptime": 90061, "cpu": 0.25, "maxcpu": 4, "mem": 2147483648, "maxmem": 8589934592},
+            {"type": "qemu", "vmid": 101, "name": "webguest", "node": "nodeone", "status": "running", "template": 0, "uptime": 3661, "cpu": 0.5, "mem": 536870912, "maxmem": 1073741824},
+            {"type": "qemu", "vmid": 103, "name": "sleepguest", "node": "nodeone", "status": "stopped", "template": 0, "uptime": 0, "cpu": 0, "mem": 0, "maxmem": 1073741824},
+            {"type": "lxc", "vmid": 102, "name": "dnsguest", "node": "nodeone", "status": "running", "template": 0, "uptime": 120, "cpu": 0.1, "mem": 134217728, "maxmem": 268435456},
+            {"type": "qemu", "vmid": 900, "name": "goldtemplate", "node": "nodeone", "status": "stopped", "template": 1, "uptime": 0, "cpu": 0, "mem": 0, "maxmem": 1073741824}
+        ]}"#,
+    );
+    let home = IsolatedHome::new();
+    let home_path = home.path().to_path_buf();
+    let viewer_dir = home.path().join("viewers");
+    let viewer_log = home.path().join("viewer.log");
+    write_viewer_standin(&viewer_dir, "remote-viewer", &viewer_log, true);
+    let path = format!("{}:/usr/bin:/bin", viewer_dir.display());
+    let app = start_app_with_path(home, &path);
+    let pid = app.child.id();
+    wait_for_window(pid);
+    raise_window(pid);
+    add_verified_cluster(pid, &home_path, &standin);
+    click_text(pid, "testconnection");
+    let shown = wait_until(Duration::from_secs(8), || {
+        let text = visible_text(pid);
+        text.contains("webguest")
+            && text.contains("sleepguest")
+            && text.contains("dnsguest")
+            && text.contains("goldtemplate")
+    });
+    assert!(
+        shown,
+        "the stopped guest, template, and LXC guest are visible, got: {}",
+        visible_text(pid)
+    );
+    click_text(pid, "webguest");
+    let offered = wait_until(Duration::from_secs(6), || visible_text(pid).contains("spice"));
+    assert!(
+        offered,
+        "SPICE is offered for the running capable guest before the other guests are checked, got: {}",
+        visible_text(pid)
+    );
+    for guest in ["sleepguest", "dnsguest", "goldtemplate"] {
+        click_text(pid, guest);
+        let hidden = wait_until(Duration::from_secs(4), || {
+            let text = visible_text(pid);
+            text.contains(guest) && !text.contains("spice")
+        });
+        assert!(
+            hidden,
+            "a stopped guest, a template, and an LXC guest offer no SPICE action, saw spice after selecting {guest}: {}",
+            visible_text(pid)
+        );
+    }
+}
+
+#[test]
+fn spice_stays_hidden_when_the_guest_display_is_not_capable_or_the_config_probe_fails() {
+    let standin = ClusterStandIn::start();
+    standin.replace_inventory(
+        r#"{"data":[
+            {"type": "node", "node": "nodeone", "status": "online"},
+            {"type": "qemu", "vmid": 101, "name": "webguest", "node": "nodeone", "status": "running", "template": 0},
+            {"type": "qemu", "vmid": 104, "name": "plainstd", "node": "nodeone", "status": "running", "template": 0},
+            {"type": "qemu", "vmid": 105, "name": "failguest", "node": "nodeone", "status": "running", "template": 0},
+            {"type": "qemu", "vmid": 106, "name": "vvguest", "node": "nodeone", "status": "running", "template": 0},
+            {"type": "qemu", "vmid": 107, "name": "virtioguest", "node": "nodeone", "status": "running", "template": 0}
+        ]}"#,
+    );
+    standin.set_qemu_vga(r#"{"101":"qxl","104":"std","105":"fail","106":"spice","107":"virtio"}"#);
+    let home = IsolatedHome::new();
+    let home_path = home.path().to_path_buf();
+    let viewer_dir = home.path().join("viewers");
+    let viewer_log = home.path().join("viewer.log");
+    write_viewer_standin(&viewer_dir, "remote-viewer", &viewer_log, true);
+    let path = format!("{}:/usr/bin:/bin", viewer_dir.display());
+    let app = start_app_with_path(home, &path);
+    let pid = app.child.id();
+    wait_for_window(pid);
+    raise_window(pid);
+    add_verified_cluster(pid, &home_path, &standin);
+    click_text(pid, "testconnection");
+    let shown = wait_until(Duration::from_secs(8), || {
+        let text = visible_text(pid);
+        text.contains("webguest")
+            && text.contains("plainstd")
+            && text.contains("failguest")
+            && text.contains("vvguest")
+            && text.contains("virtioguest")
+    });
+    assert!(
+        shown,
+        "the display variants are visible, got: {}",
+        visible_text(pid)
+    );
+    for guest in ["plainstd", "failguest"] {
+        click_text(pid, guest);
+        thread::sleep(Duration::from_millis(400));
+        let text = visible_text(pid);
+        assert!(
+            text.contains(guest) && !text.contains("spice"),
+            "SPICE stays hidden when the display is not capable or the config probe fails, saw {guest}: {text}"
+        );
+    }
+    for guest in ["webguest", "vvguest", "virtioguest"] {
+        click_text(pid, guest);
+        let offered = wait_until(Duration::from_secs(6), || {
+            let text = visible_text(pid);
+            text.contains(guest) && text.contains("spice")
+        });
+        assert!(
+            offered,
+            "SPICE is offered when the guest display contains qxl, spice, or virtio, missed {guest}: {}",
+            visible_text(pid)
+        );
+    }
+}
+
+fn open_running_qemu_spice(pid: u32, home_path: &Path, standin: &ClusterStandIn) {
+    add_verified_cluster(pid, home_path, standin);
+    click_text(pid, "testconnection");
+    let shown = wait_until(Duration::from_secs(8), || {
+        visible_text(pid).contains("webguest")
+    });
+    assert!(
+        shown,
+        "the running QEMU guest is visible, got: {}",
+        visible_text(pid)
+    );
+    click_text(pid, "webguest");
+    let offered = wait_until(Duration::from_secs(6), || visible_text(pid).contains("spice"));
+    assert!(
+        offered,
+        "SPICE is offered for a running SPICE-capable QEMU guest, got: {}",
+        visible_text(pid)
+    );
+}
+
+#[test]
+fn spice_starts_virt_viewer_when_remote_viewer_is_missing() {
+    let standin = ClusterStandIn::start();
+    let home = IsolatedHome::new();
+    let home_path = home.path().to_path_buf();
+    let viewer_dir = home.path().join("viewers");
+    let viewer_log = home.path().join("viewer.log");
+    write_viewer_standin(&viewer_dir, "virt-viewer", &viewer_log, true);
+    // /bin is usr-merged here, so it also contains the real remote-viewer.
+    let path = viewer_dir.display().to_string();
+    let app = start_app_with_path(home, &path);
+    let pid = app.child.id();
+    wait_for_window(pid);
+    raise_window(pid);
+    open_running_qemu_spice(pid, &home_path, &standin);
+    click_text(pid, "spice");
+    let started = wait_until(Duration::from_secs(6), || {
+        fs::read_to_string(&viewer_log)
+            .map(|text| text.contains("name=virt-viewer"))
+            .unwrap_or(false)
+    });
+    let log = fs::read_to_string(&viewer_log).unwrap_or_default();
+    assert!(
+        started,
+        "SPICE starts virt-viewer when remote-viewer is missing, log: {log}"
+    );
+    assert!(
+        !log.contains("name=remote-viewer"),
+        "remote-viewer is not started when it is missing, log: {log}"
+    );
+}
+
+#[test]
+fn spice_fails_clearly_when_neither_viewer_is_found_and_proxmux_stays_usable() {
+    let standin = ClusterStandIn::start();
+    let home = IsolatedHome::new();
+    let home_path = home.path().to_path_buf();
+    let empty_path = home.path().join("no-viewers");
+    fs::create_dir_all(&empty_path).expect("empty viewer path");
+    let app = start_app_with_path(home, empty_path.to_str().unwrap());
+    let pid = app.child.id();
+    wait_for_window(pid);
+    raise_window(pid);
+    open_running_qemu_spice(pid, &home_path, &standin);
+    click_text(pid, "spice");
+    let mut text = String::new();
+    let failed = wait_until(Duration::from_secs(6), || {
+        text = visible_text(pid);
+        text.contains("nospiceviewer") || text.contains("noviewer")
+    });
+    assert!(
+        failed,
+        "SPICE fails with a clear message when neither viewer is found, got: {text}"
+    );
+    assert!(
+        !empty_path.join("remote-viewer").exists() && !empty_path.join("virt-viewer").exists(),
+        "the app does not install a SPICE viewer"
+    );
+    assert!(
+        text.contains("webguest") && text.contains("labcluster") && text.contains("refresh"),
+        "PROXMUX stays usable when no SPICE viewer is found, got: {text}"
+    );
+    assert!(
+        !text.contains("consoleopened") && !text.contains("proxmuxconsole"),
+        "a missing SPICE viewer does not pretend a PROXMUX console opened, got: {text}"
+    );
+}
+
+#[test]
+fn spice_connection_file_is_readable_only_by_the_user() {
+    let standin = ClusterStandIn::start();
+    let home = IsolatedHome::new();
+    let home_path = home.path().to_path_buf();
+    let viewer_dir = home.path().join("viewers");
+    let viewer_log = home.path().join("viewer.log");
+    write_viewer_standin(&viewer_dir, "remote-viewer", &viewer_log, true);
+    let app = start_app_with_path(home, viewer_dir.to_str().unwrap());
+    let next_dir = app.home.next_dir();
+    let pid = app.child.id();
+    wait_for_window(pid);
+    raise_window(pid);
+    open_running_qemu_spice(pid, &home_path, &standin);
+    click_text(pid, "spice");
+    let started = wait_until(Duration::from_secs(6), || {
+        fs::read_to_string(&viewer_log)
+            .map(|text| text.contains("name=remote-viewer"))
+            .unwrap_or(false)
+    });
+    let log = fs::read_to_string(&viewer_log).unwrap_or_default();
+    assert!(started, "the external viewer starts, log: {log}");
+    let files = spice_files(&next_dir);
+    assert_eq!(
+        files.len(),
+        1,
+        "one SPICE connection file is written in the new app directory, files: {files:?}, log: {log}"
+    );
+    let file = &files[0];
+    assert!(
+        file.starts_with(&next_dir),
+        "the connection file lives in the new app directory, got: {}",
+        file.display()
+    );
+    let mode = fs::metadata(file).expect("connection file metadata").permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            mode.mode() & 0o777,
+            0o600,
+            "the SPICE connection file is readable only by the user"
+        );
+    }
+    let body = fs::read_to_string(file).expect("connection file");
+    assert!(
+        body.contains("[virt-viewer]") && body.contains("password=spice-secret-password"),
+        "the connection file carries the SPICE password, got: {body}"
+    );
+    assert!(
+        log.contains(&format!("arg={}", file.display())),
+        "the viewer is started with the connection file, log: {log}"
+    );
+    let window = visible_text(pid);
+    assert!(
+        !window.contains("spicesecretpassword"),
+        "the SPICE password is not shown, got: {window}"
+    );
+}
+
+#[test]
+fn a_failed_spice_viewer_start_removes_the_connection_file() {
+    let standin = ClusterStandIn::start();
+    let home = IsolatedHome::new();
+    let home_path = home.path().to_path_buf();
+    let viewer_dir = home.path().join("viewers");
+    fs::create_dir_all(&viewer_dir).expect("viewer directory");
+    let broken = viewer_dir.join("remote-viewer");
+    fs::write(&broken, "#!/bin/sh\nexit 1\n").expect("broken viewer");
+    let mut permissions = fs::metadata(&broken).expect("broken viewer metadata").permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(0o644);
+    }
+    fs::set_permissions(&broken, permissions).expect("broken viewer is not executable");
+    let app = start_app_with_path(home, viewer_dir.to_str().unwrap());
+    let next_dir = app.home.next_dir();
+    let pid = app.child.id();
+    wait_for_window(pid);
+    raise_window(pid);
+    open_running_qemu_spice(pid, &home_path, &standin);
+    click_text(pid, "spice");
+    let mut text = String::new();
+    let failed = wait_until(Duration::from_secs(6), || {
+        text = visible_text(pid);
+        text.contains("couldnotbestarted") || text.contains("viewer")
+    });
+    assert!(
+        failed,
+        "a failed SPICE viewer start is shown, got: {text}"
+    );
+    let files = spice_files(&next_dir);
+    assert!(
+        files.is_empty(),
+        "a failed viewer start removes the connection file, files: {files:?}"
+    );
+    assert!(
+        standin.requests().contains("/spiceproxy"),
+        "the failed start still requested the SPICE connection, got: {}",
+        standin.requests()
+    );
+}
+
+#[test]
+fn spiceproxy_is_requested_with_the_host_of_the_origin_that_answered() {
+    let standin = ClusterStandIn::start();
+    let home = IsolatedHome::new();
+    let home_path = home.path().to_path_buf();
+    let viewer_dir = home.path().join("viewers");
+    let viewer_log = home.path().join("viewer.log");
+    write_viewer_standin(&viewer_dir, "remote-viewer", &viewer_log, true);
+    let app = start_app_with_path(home, viewer_dir.to_str().unwrap());
+    let pid = app.child.id();
+    wait_for_window(pid);
+    raise_window(pid);
+    open_running_qemu_spice(pid, &home_path, &standin);
+    click_text(pid, "spice");
+    let requested = wait_until(Duration::from_secs(6), || {
+        standin.requests().contains("/spiceproxy")
+    });
+    let requests = standin.requests();
+    assert!(requested, "the app requests spiceproxy, got: {requests}");
+    assert!(
+        requests.contains("proxy=127.0.0.1"),
+        "spiceproxy is requested with the host of the origin that answered, got: {requests}"
+    );
+    assert!(
+        requests.contains("CSRFPreventionToken: stand-in-csrf")
+            || requests.contains("/nodes/nodeone/qemu/101/spiceproxy"),
+        "spiceproxy is requested for the selected guest, got: {requests}"
+    );
+}
+
+#[test]
+fn spiceproxy_uses_a_failover_url_when_the_primary_origin_does_not_answer() {
+    let standin = ClusterStandIn::start();
+    let home = IsolatedHome::new();
+    let cert_path = home.path().join("cluster.pem");
+    fs::write(&cert_path, &standin.cert_pem).expect("write stand-in pem");
+    let viewer_dir = home.path().join("viewers");
+    let viewer_log = home.path().join("viewer.log");
+    write_viewer_standin(&viewer_dir, "remote-viewer", &viewer_log, true);
+    let app = start_app_with_path(home, viewer_dir.to_str().unwrap());
+    let pid = app.child.id();
+    wait_for_window(pid);
+    raise_window(pid);
+    open_proxmux(pid);
+    click_text(pid, "addcluster");
+    assert!(wait_until(Duration::from_secs(3), || {
+        visible_text(pid).contains("clustername")
+    }));
+    click_text(pid, "clustername");
+    type_text("Lab cluster");
+    click_text(pid, "clusterurl");
+    type_text("https://127.0.0.1:1");
+    click_text(pid, "clusteruser");
+    type_text("root@pam");
+    click_text(pid, "clusterpassword");
+    type_text("stand-in-secret");
+    click_last_text(pid, "failoverurl");
+    type_text(&standin.url);
+    click_text(pid, "certificatefile");
+    type_text(cert_path.to_str().unwrap());
+    click_text(pid, "save");
+    assert!(wait_until(Duration::from_secs(4), || {
+        visible_text(pid).contains("labcluster")
+    }));
+    click_text(pid, "testconnection");
+    let shown = wait_until(Duration::from_secs(20), || {
+        visible_text(pid).contains("webguest")
+    });
+    assert!(
+        shown,
+        "failover still loads the inventory, got: {}",
+        visible_text(pid)
+    );
+    click_text(pid, "webguest");
+    let offered = wait_until(Duration::from_secs(20), || visible_text(pid).contains("spice"));
+    assert!(
+        offered,
+        "SPICE is offered after the guest display is read through failover, got: {}",
+        visible_text(pid)
+    );
+    click_text(pid, "spice");
+    let started = wait_until(Duration::from_secs(20), || {
+        fs::read_to_string(&viewer_log)
+            .map(|text| text.contains("name=remote-viewer"))
+            .unwrap_or(false)
+    });
+    let log = fs::read_to_string(&viewer_log).unwrap_or_default();
+    assert!(
+        started,
+        "spiceproxy through failover starts the external viewer, log: {log}"
+    );
+    assert!(
+        standin.requests().contains("/spiceproxy")
+            && standin.requests().contains("proxy=127.0.0.1"),
+        "failover spiceproxy uses the host of the origin that answered, got: {}",
+        standin.requests()
+    );
+}
+

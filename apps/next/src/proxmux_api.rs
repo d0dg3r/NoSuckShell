@@ -82,6 +82,15 @@ pub struct InventoryItem {
     pub cpu: f64,
     pub mem: u64,
     pub maxmem: u64,
+    pub node: String,
+    pub vmid: u64,
+    pub status: String,
+    pub qemu: bool,
+}
+
+struct ClusterAuth {
+    ticket: String,
+    csrf: String,
 }
 
 fn cluster_bases(cluster: &StoredCluster) -> Vec<String> {
@@ -95,7 +104,7 @@ fn cluster_bases(cluster: &StoredCluster) -> Vec<String> {
     bases
 }
 
-fn ticket_for(client: &Client, cluster: &StoredCluster, base: &str) -> Result<String, ConnectError> {
+fn ticket_for(client: &Client, cluster: &StoredCluster, base: &str) -> Result<ClusterAuth, ConnectError> {
     let ticket_url = format!("{base}/api2/json/access/ticket");
     let mut form = vec![
         ("username", cluster.user.as_str()),
@@ -128,7 +137,12 @@ fn ticket_for(client: &Client, cluster: &StoredCluster, base: &str) -> Result<St
             message: "This cluster did not connect.".to_string(),
         });
     }
-    Ok(ticket)
+    let csrf = body
+        .pointer("/data/CSRFPreventionToken")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    Ok(ClusterAuth { ticket, csrf })
 }
 
 fn fetch_inventory_from(
@@ -136,10 +150,10 @@ fn fetch_inventory_from(
     cluster: &StoredCluster,
     base: &str,
 ) -> Result<Vec<InventoryItem>, ConnectError> {
-    let ticket = ticket_for(client, cluster, base)?;
+    let auth = ticket_for(client, cluster, base)?;
     let response = client
         .get(format!("{base}/api2/json/cluster/resources"))
-        .header("Cookie", format!("PVEAuthCookie={ticket}"))
+        .header("Cookie", format!("PVEAuthCookie={}", auth.ticket))
         .send()
         .map_err(|err| fail_connect(cluster, err))?;
     if !response.status().is_success() {
@@ -163,49 +177,69 @@ fn fetch_inventory_from(
             .map(|v| v.as_bool().unwrap_or(false) || v.as_i64().unwrap_or(0) != 0 || v.as_u64().unwrap_or(0) != 0)
             .unwrap_or(false);
         let item = match kind {
-            "node" => InventoryItem {
-                key: format!(
-                    "node:{}",
-                    row.get("node").and_then(|v| v.as_str()).unwrap_or("node")
-                ),
-                kind: "Node".to_string(),
-                name: row
+            "node" => {
+                let node = row
                     .get("node")
                     .and_then(|v| v.as_str())
                     .unwrap_or("node")
-                    .to_string(),
-                template: false,
-                uptime: row.get("uptime").and_then(|v| v.as_u64()).unwrap_or(0),
-                cpu: row.get("cpu").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                mem: row.get("mem").and_then(|v| v.as_u64()).unwrap_or(0),
-                maxmem: row.get("maxmem").and_then(|v| v.as_u64()).unwrap_or(0),
-            },
-            "qemu" | "lxc" => InventoryItem {
-                key: format!(
-                    "{}:{}",
-                    kind,
-                    row.get("vmid")
-                        .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n as u64)))
-                        .unwrap_or(0)
-                ),
-                kind: if template {
-                    "Template".to_string()
-                } else if kind == "lxc" {
-                    "LXC".to_string()
-                } else {
-                    "VM".to_string()
-                },
-                name: row
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("guest")
-                    .to_string(),
-                template,
-                uptime: row.get("uptime").and_then(|v| v.as_u64()).unwrap_or(0),
-                cpu: row.get("cpu").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                mem: row.get("mem").and_then(|v| v.as_u64()).unwrap_or(0),
-                maxmem: row.get("maxmem").and_then(|v| v.as_u64()).unwrap_or(0),
-            },
+                    .to_string();
+                InventoryItem {
+                    key: format!("node:{node}"),
+                    kind: "Node".to_string(),
+                    name: node.clone(),
+                    template: false,
+                    uptime: row.get("uptime").and_then(|v| v.as_u64()).unwrap_or(0),
+                    cpu: row.get("cpu").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    mem: row.get("mem").and_then(|v| v.as_u64()).unwrap_or(0),
+                    maxmem: row.get("maxmem").and_then(|v| v.as_u64()).unwrap_or(0),
+                    node,
+                    vmid: 0,
+                    status: row
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    qemu: false,
+                }
+            }
+            "qemu" | "lxc" => {
+                let vmid = row
+                    .get("vmid")
+                    .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n as u64)))
+                    .unwrap_or(0);
+                InventoryItem {
+                    key: format!("{kind}:{vmid}"),
+                    kind: if template {
+                        "Template".to_string()
+                    } else if kind == "lxc" {
+                        "LXC".to_string()
+                    } else {
+                        "VM".to_string()
+                    },
+                    name: row
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("guest")
+                        .to_string(),
+                    template,
+                    uptime: row.get("uptime").and_then(|v| v.as_u64()).unwrap_or(0),
+                    cpu: row.get("cpu").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    mem: row.get("mem").and_then(|v| v.as_u64()).unwrap_or(0),
+                    maxmem: row.get("maxmem").and_then(|v| v.as_u64()).unwrap_or(0),
+                    node: row
+                        .get("node")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    vmid,
+                    status: row
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    qemu: kind == "qemu",
+                }
+            }
             _ => continue,
         };
         items.push(item);
@@ -240,10 +274,10 @@ fn test_connection_at(
     cluster: &StoredCluster,
     base: &str,
 ) -> Result<(), ConnectError> {
-    let ticket = ticket_for(client, cluster, base)?;
+    let auth = ticket_for(client, cluster, base)?;
     let version = client
         .get(format!("{base}/api2/json/version"))
-        .header("Cookie", format!("PVEAuthCookie={ticket}"))
+        .header("Cookie", format!("PVEAuthCookie={}", auth.ticket))
         .send()
         .map_err(|err| fail_connect(cluster, err))?;
     if !version.status().is_success() {
@@ -267,6 +301,141 @@ pub fn test_connection(cluster: &StoredCluster, http_proxy_url: &str) -> Result<
     for base in cluster_bases(cluster) {
         match test_connection_at(&client, cluster, &base) {
             Ok(()) => return Ok(()),
+            Err(err) => last = err,
+        }
+    }
+    Err(last)
+}
+
+pub fn origin_host(base: &str) -> String {
+    let rest = base.split("://").nth(1).unwrap_or(base);
+    let hostport = rest.split('/').next().unwrap_or(rest);
+    if let Some(stripped) = hostport.strip_prefix('[') {
+        return stripped
+            .split(']')
+            .next()
+            .unwrap_or(stripped)
+            .to_string();
+    }
+    hostport
+        .rsplit_once(':')
+        .map(|(host, _)| host.to_string())
+        .unwrap_or_else(|| hostport.to_string())
+}
+
+fn qemu_config_from(
+    client: &Client,
+    cluster: &StoredCluster,
+    base: &str,
+    node: &str,
+    vmid: u64,
+) -> Result<Value, ConnectError> {
+    let auth = ticket_for(client, cluster, base)?;
+    let response = client
+        .get(format!("{base}/api2/json/nodes/{node}/qemu/{vmid}/config"))
+        .header("Cookie", format!("PVEAuthCookie={}", auth.ticket))
+        .send()
+        .map_err(|err| fail_connect(cluster, err))?;
+    if !response.status().is_success() {
+        return Err(ConnectError {
+            message: "The guest display could not be read.".to_string(),
+        });
+    }
+    let body: Value = response.json().map_err(|_| ConnectError {
+        message: "The guest display could not be read.".to_string(),
+    })?;
+    Ok(body.get("data").cloned().unwrap_or(Value::Null))
+}
+
+pub fn qemu_spice_capable(
+    cluster: &StoredCluster,
+    http_proxy_url: &str,
+    node: &str,
+    vmid: u64,
+) -> Result<bool, ConnectError> {
+    if node.trim().is_empty() || vmid == 0 {
+        return Ok(false);
+    }
+    if cluster.password.trim().is_empty() {
+        return Err(ConnectError {
+            message: "Sign in again. This cluster has no password.".to_string(),
+        });
+    }
+    let client = http_client(cluster, http_proxy_url)?;
+    let mut last = ConnectError {
+        message: "The guest display could not be read.".to_string(),
+    };
+    for base in cluster_bases(cluster) {
+        match qemu_config_from(&client, cluster, &base, node, vmid) {
+            Ok(data) => return Ok(spice_capable_from_qemu_config(&data)),
+            Err(err) => last = err,
+        }
+    }
+    Err(last)
+}
+
+fn spice_capable_from_qemu_config(data: &Value) -> bool {
+    let vga = match data.get("vga") {
+        Some(Value::String(text)) => text.to_lowercase(),
+        Some(Value::Number(number)) => number.to_string().to_lowercase(),
+        _ => String::new(),
+    };
+    vga.contains("qxl") || vga.contains("spice") || vga.contains("virtio")
+}
+
+fn spiceproxy_from(
+    client: &Client,
+    cluster: &StoredCluster,
+    base: &str,
+    node: &str,
+    vmid: u64,
+) -> Result<Value, ConnectError> {
+    let auth = ticket_for(client, cluster, base)?;
+    let proxy = origin_host(base);
+    let mut request = client
+        .post(format!(
+            "{base}/api2/json/nodes/{node}/qemu/{vmid}/spiceproxy"
+        ))
+        .header("Cookie", format!("PVEAuthCookie={}", auth.ticket))
+        .form(&[("proxy", proxy.as_str())]);
+    if !auth.csrf.is_empty() {
+        request = request.header("CSRFPreventionToken", auth.csrf);
+    }
+    let response = request.send().map_err(|err| fail_connect(cluster, err))?;
+    if !response.status().is_success() {
+        return Err(ConnectError {
+            message: "The SPICE connection could not be requested.".to_string(),
+        });
+    }
+    let body: Value = response.json().map_err(|_| ConnectError {
+        message: "The SPICE connection could not be requested.".to_string(),
+    })?;
+    Ok(body.get("data").cloned().unwrap_or(Value::Null))
+}
+
+pub fn request_spiceproxy(
+    cluster: &StoredCluster,
+    http_proxy_url: &str,
+    node: &str,
+    vmid: u64,
+) -> Result<Value, ConnectError> {
+    if node.trim().is_empty() || vmid == 0 {
+        return Err(ConnectError {
+            message: "SPICE needs a running QEMU guest with a node and VMID.".to_string(),
+        });
+    }
+    if cluster.password.trim().is_empty() {
+        return Err(ConnectError {
+            message: "Sign in again. This cluster has no password.".to_string(),
+        });
+    }
+    let client = http_client(cluster, http_proxy_url)?;
+    let mut last = ConnectError {
+        message: "The SPICE connection could not be requested.".to_string(),
+    };
+    for base in cluster_bases(cluster) {
+        match spiceproxy_from(&client, cluster, &base, node, vmid) {
+            Ok(data) => return Ok(data),
             Err(err) => last = err,
         }
     }
