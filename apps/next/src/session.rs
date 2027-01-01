@@ -12,8 +12,24 @@ use crate::hosts::{chosen_ssh_directory, platform_ssh_directory};
 
 const CONNECT_TIMEOUT_SECS: u32 = 3;
 
+#[derive(Clone)]
+pub struct QuickConnectTarget {
+    pub host: String,
+    pub user: String,
+    pub port: Option<u16>,
+    pub identity_file: String,
+    pub proxy_jump: String,
+    pub proxy_command: String,
+    pub auto_trust: bool,
+}
+
+enum SessionLaunch {
+    Saved { alias: String },
+    Quick(QuickConnectTarget),
+}
+
 pub struct SessionBackend {
-    alias: String,
+    launch: SessionLaunch,
     writer: Option<Box<dyn Write + Send>>,
     master: Option<Box<dyn MasterPty + Send>>,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
@@ -38,7 +54,7 @@ impl TerminalBackend for SessionBackend {
     fn start(&mut self, output: TerminalOutput) -> Result<(), TerminalError> {
         let ssh = resolve_ssh().map_err(TerminalError::StartError)?;
         let ssh_dir = chosen_ssh_directory().map_err(TerminalError::StartError)?;
-        let command = ssh_command(&ssh, &ssh_dir, &self.alias);
+        let command = ssh_command(&ssh, &ssh_dir, &self.launch);
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 24,
@@ -113,7 +129,21 @@ pub fn prepare_session(alias: &str) -> Result<SessionBackend, String> {
     resolve_ssh()?;
     chosen_ssh_directory()?;
     Ok(SessionBackend {
-        alias: alias.to_string(),
+        launch: SessionLaunch::Saved {
+            alias: alias.to_string(),
+        },
+        writer: None,
+        master: None,
+        child: None,
+        transcript: Arc::new(Mutex::new(String::new())),
+    })
+}
+
+pub fn prepare_quick_session(target: QuickConnectTarget) -> Result<SessionBackend, String> {
+    resolve_ssh()?;
+    chosen_ssh_directory()?;
+    Ok(SessionBackend {
+        launch: SessionLaunch::Quick(target),
         writer: None,
         master: None,
         child: None,
@@ -174,17 +204,19 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn ssh_command(ssh: &Path, ssh_dir: &Path, alias: &str) -> CommandBuilder {
+fn ssh_command(ssh: &Path, ssh_dir: &Path, launch: &SessionLaunch) -> CommandBuilder {
     let mut command = CommandBuilder::new(ssh);
     if platform_ssh_directory().as_deref() != Some(ssh_dir) {
         command.arg("-F");
         command.arg(ssh_dir.join("config"));
     }
+    let policy = match launch {
+        SessionLaunch::Saved { alias } => host_key_policy(ssh_dir, alias),
+        SessionLaunch::Quick(target) if target.auto_trust => "accept-new",
+        SessionLaunch::Quick(_) => "ask",
+    };
     command.arg("-o");
-    command.arg(format!(
-        "StrictHostKeyChecking={}",
-        host_key_policy(ssh_dir, alias)
-    ));
+    command.arg(format!("StrictHostKeyChecking={policy}"));
     command.arg("-o");
     command.arg(format!(
         "UserKnownHostsFile={}",
@@ -194,7 +226,35 @@ fn ssh_command(ssh: &Path, ssh_dir: &Path, alias: &str) -> CommandBuilder {
     command.arg(format!("ConnectTimeout={CONNECT_TIMEOUT_SECS}"));
     command.arg("-o");
     command.arg("ConnectionAttempts=1");
-    command.arg(alias);
+    match launch {
+        SessionLaunch::Saved { alias } => {
+            command.arg(alias);
+        }
+        SessionLaunch::Quick(target) => {
+            if let Some(port) = target.port {
+                command.arg("-p");
+                command.arg(port.to_string());
+            }
+            if !target.identity_file.is_empty() {
+                command.arg("-i");
+                command.arg(&target.identity_file);
+                command.arg("-o");
+                command.arg("IdentitiesOnly=yes");
+            }
+            if !target.proxy_jump.is_empty() {
+                command.arg("-J");
+                command.arg(&target.proxy_jump);
+            } else if !target.proxy_command.is_empty() {
+                command.arg("-o");
+                command.arg(format!("ProxyCommand={}", target.proxy_command));
+            }
+            if target.user.is_empty() {
+                command.arg(&target.host);
+            } else {
+                command.arg(format!("{}@{}", target.user, target.host));
+            }
+        }
+    }
     command.env("TERM", "xterm-256color");
     // Keep password, passphrase, and host-key questions in the session view.
     command.env("SSH_ASKPASS_REQUIRE", "never");

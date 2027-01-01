@@ -1,4 +1,5 @@
 mod hosts;
+mod quick_connect;
 mod session;
 mod ssh_edit;
 
@@ -10,7 +11,10 @@ use std::time::Duration;
 use freya::prelude::*;
 use freya::terminal::{Terminal, TerminalHandle, TerminalId};
 use hosts::{HostList, load_host_list};
-use session::{host_key_changed, host_key_question_waiting, prepare_session};
+use session::{
+    host_key_changed, host_key_question_waiting, prepare_quick_session, prepare_session,
+    QuickConnectTarget,
+};
 use ssh_edit::HostFields;
 
 const GROUND: (u8, u8, u8) = (14, 18, 24);
@@ -61,6 +65,7 @@ enum EditorPane {
     Add,
     Edit,
     Raw,
+    QuickConnect,
 }
 
 #[derive(Clone, Copy)]
@@ -78,11 +83,20 @@ struct EditorState {
     raw: State<String>,
     editing_alias: State<String>,
     show_side_panel: State<bool>,
+    quick_mode: State<quick_connect::QuickConnectMode>,
+    quick_wizard_step: State<u8>,
+    quick_host: State<String>,
+    quick_user: State<String>,
+    quick_command: State<String>,
+    quick_identity: State<String>,
+    quick_jump: State<String>,
+    quick_proxy: State<String>,
+    quick_auto_trust: State<bool>,
 }
 
 #[derive(Clone)]
 struct OpenSession {
-    alias: String,
+    title: String,
     handle: TerminalHandle,
     transcript: Arc<Mutex<String>>,
 }
@@ -108,6 +122,15 @@ fn app() -> impl IntoElement {
         raw: use_state(String::new),
         editing_alias: use_state(String::new),
         show_side_panel: use_state(|| false),
+        quick_mode: use_state(|| quick_connect::QuickConnectMode::Smart),
+        quick_wizard_step: use_state(|| 1),
+        quick_host: use_state(String::new),
+        quick_user: use_state(String::new),
+        quick_command: use_state(String::new),
+        quick_identity: use_state(String::new),
+        quick_jump: use_state(String::new),
+        quick_proxy: use_state(String::new),
+        quick_auto_trust: use_state(|| false),
     };
     let open_session = use_state(|| None::<OpenSession>);
     let session_error = use_state(|| None::<String>);
@@ -130,7 +153,7 @@ fn app() -> impl IntoElement {
             .child(if side_visible {
                 side_panel(editor, open_session, session_error, terminal_id).into_element()
             } else {
-                workspace_pane(editor, open_session).into_element()
+                workspace_pane(editor, open_session, session_error, terminal_id).into_element()
             })
     } else {
         rect()
@@ -142,7 +165,12 @@ fn app() -> impl IntoElement {
                 session_error,
                 terminal_id,
             ))
-            .child(workspace_pane(editor, open_session))
+            .child(workspace_pane(
+                editor,
+                open_session,
+                session_error,
+                terminal_id,
+            ))
     };
 
     let startup = GlobalContexts::get().get_context::<StartupError>();
@@ -279,6 +307,14 @@ fn side_panel(
             session_error,
             terminal_id,
         ))
+        .child(
+            rect().padding(Gaps::new(0., 10., 8., 10.)).child(
+                Button::new()
+                    .flat()
+                    .on_press(move |_| open_quick_connect(editor))
+                    .child(label().text("Quick connect").color(ACCENT).font_size(12.)),
+            ),
+        )
 }
 
 fn host_rows(
@@ -409,20 +445,52 @@ fn open_saved_host(alias: &str, terminal_id: TerminalId) -> Result<OpenSession, 
         }
     })?;
     Ok(OpenSession {
-        alias: alias.to_string(),
+        title: alias.to_string(),
         handle,
         transcript,
     })
 }
 
+fn open_quick_session(target: QuickConnectTarget, terminal_id: TerminalId) -> Result<OpenSession, String> {
+    let title = quick_connect_title(&target);
+    let backend = prepare_quick_session(target)?;
+    let transcript = backend.transcript();
+    let handle = TerminalHandle::new(terminal_id, backend, None).map_err(|error| {
+        let message = error.to_string();
+        if message.contains("ssh client was not found") {
+            "The ssh client was not found.".to_string()
+        } else {
+            "The SSH session could not be started.".to_string()
+        }
+    })?;
+    Ok(OpenSession {
+        title,
+        handle,
+        transcript,
+    })
+}
+
+fn quick_connect_title(target: &QuickConnectTarget) -> String {
+    if target.user.is_empty() {
+        format!("Quick: {}", target.host)
+    } else {
+        format!("Quick: {}@{}", target.user, target.host)
+    }
+}
+
 fn workspace_pane(
     editor: EditorState,
     open_session: State<Option<OpenSession>>,
+    session_error: State<Option<String>>,
+    terminal_id: TerminalId,
 ) -> impl IntoElement {
     match *editor.pane.read() {
         EditorPane::Workspace => split_workspace(open_session).into_element(),
         EditorPane::Add | EditorPane::Edit => host_form(editor).into_element(),
         EditorPane::Raw => raw_editor(editor).into_element(),
+        EditorPane::QuickConnect => {
+            quick_connect_form(editor, open_session, session_error, terminal_id).into_element()
+        }
     }
 }
 
@@ -431,7 +499,7 @@ fn split_workspace(open_session: State<Option<OpenSession>>) -> impl IntoElement
     let session = open_session.read().clone();
     let title = session
         .as_ref()
-        .map(|session| session.alias.clone())
+        .map(|session| session.title.clone())
         .unwrap_or_else(|| "Split workspace".to_string());
     let trust = session.as_ref().is_some_and(|session| {
         session
@@ -596,6 +664,190 @@ fn raw_editor(editor: EditorState) -> impl IntoElement {
                 .width(Size::fill())
                 .height(Size::flex(1.)),
         )
+}
+
+fn open_quick_connect(mut editor: EditorState) {
+    editor.quick_host.set(String::new());
+    editor.quick_user.set(quick_connect::default_user());
+    editor.quick_command.set(String::new());
+    editor.quick_wizard_step.set(1);
+    editor.action_error.set(None);
+    editor.pane.set(EditorPane::QuickConnect);
+    editor.show_side_panel.set(false);
+}
+
+fn quick_connect_form(
+    editor: EditorState,
+    open_session: State<Option<OpenSession>>,
+    session_error: State<Option<String>>,
+    terminal_id: TerminalId,
+) -> impl IntoElement {
+    let mode = *editor.quick_mode.read();
+    let wizard_step = *editor.quick_wizard_step.read();
+    let auto_trust = *editor.quick_auto_trust.read();
+    let mut form = rect()
+        .width(Size::flex(1.))
+        .height(Size::fill())
+        .background(GROUND)
+        .padding(Gaps::new_all(16.))
+        .a11y_role(AccessibilityRole::Group)
+        .a11y_alt("Quick connect")
+        .child(label().text("Quick connect").color(TEXT).font_size(18.))
+        .child(
+            rect()
+                .horizontal()
+                .padding(Gaps::new(8., 0., 8., 0.))
+                .child(mode_button(editor, "Smart form", quick_connect::QuickConnectMode::Smart, mode))
+                .child(mode_button(editor, "Wizard", quick_connect::QuickConnectMode::Wizard, mode))
+                .child(mode_button(editor, "Command", quick_connect::QuickConnectMode::Command, mode)),
+        );
+    match mode {
+        quick_connect::QuickConnectMode::Smart => {
+            form = form
+                .child(form_field("Host", editor.quick_host, true))
+                .child(form_field("User", editor.quick_user, true));
+        }
+        quick_connect::QuickConnectMode::Wizard if wizard_step == 1 => {
+            form = form
+                .child(label().text("Step 1 of 2: Host").color(MUTED).font_size(12.))
+                .child(form_field("Host", editor.quick_host, true));
+        }
+        quick_connect::QuickConnectMode::Wizard => {
+            form = form
+                .child(label().text("Step 2 of 2: User").color(MUTED).font_size(12.))
+                .child(form_field("User", editor.quick_user, true));
+        }
+        quick_connect::QuickConnectMode::Command => {
+            form = form.child(form_field("Target command", editor.quick_command, true));
+        }
+    }
+    if mode != quick_connect::QuickConnectMode::Wizard || wizard_step == 2 {
+        form = form
+            .child(form_field("Identity file", editor.quick_identity, true))
+            .child(form_field("Proxy jump", editor.quick_jump, true))
+            .child(form_field("Proxy command", editor.quick_proxy, true));
+    }
+    form = form.child(
+        Button::new()
+            .flat()
+            .on_press(move |_| {
+                let mut auto_trust = editor.quick_auto_trust;
+                let next = !*auto_trust.read();
+                auto_trust.set(next);
+            })
+            .child(
+                label()
+                    .text(if auto_trust {
+                        "Auto-trust on"
+                    } else {
+                        "Auto-trust off"
+                    })
+                    .color(ACCENT)
+                    .font_size(12.),
+            ),
+    );
+    let wizard_host_step = mode == quick_connect::QuickConnectMode::Wizard && wizard_step == 1;
+    form.child(
+        rect()
+            .horizontal()
+            .padding(Gaps::new(12., 0., 0., 0.))
+            .child(if wizard_host_step {
+                Button::new()
+                    .on_press(move |_| {
+                        start_quick_connect(editor, open_session, session_error, terminal_id)
+                    })
+                    .child(label().text("Next").color(TEXT).font_size(14.))
+                    .into_element()
+            } else {
+                Button::new()
+                    .on_press(move |_| {
+                        start_quick_connect(editor, open_session, session_error, terminal_id)
+                    })
+                    .child(label().text("Start quick connect").color(TEXT).font_size(14.))
+                    .into_element()
+            })
+            .child(
+                Button::new()
+                    .flat()
+                    .on_press(move |_| close_editor(editor))
+                    .child(label().text("Cancel").color(MUTED).font_size(14.)),
+            ),
+    )
+}
+
+fn mode_button(
+    editor: EditorState,
+    name: &'static str,
+    wanted: quick_connect::QuickConnectMode,
+    current: quick_connect::QuickConnectMode,
+) -> impl IntoElement {
+    Button::new()
+        .flat()
+        .on_press(move |_| {
+            let mut mode = editor.quick_mode;
+            mode.set(wanted);
+            let mut step = editor.quick_wizard_step;
+            step.set(1);
+        })
+        .child(
+            label()
+                .text(name)
+                .color(if current == wanted { ACCENT } else { MUTED })
+                .font_size(12.),
+        )
+}
+
+fn start_quick_connect(
+    mut editor: EditorState,
+    mut open_session: State<Option<OpenSession>>,
+    mut session_error: State<Option<String>>,
+    terminal_id: TerminalId,
+) {
+    let mode = *editor.quick_mode.read();
+    if mode == quick_connect::QuickConnectMode::Wizard && *editor.quick_wizard_step.read() == 1 {
+        match quick_connect::parse_request(
+            mode,
+            &editor.quick_host.read(),
+            &editor.quick_user.read(),
+            &editor.quick_command.read(),
+            &editor.quick_identity.read(),
+            &editor.quick_jump.read(),
+            &editor.quick_proxy.read(),
+            *editor.quick_auto_trust.read(),
+        ) {
+            Ok(_) => {
+                editor.action_error.set(None);
+                editor.quick_wizard_step.set(2);
+            }
+            Err(error) => editor.action_error.set(Some(error)),
+        }
+        return;
+    }
+    match quick_connect::parse_request(
+        mode,
+        &editor.quick_host.read(),
+        &editor.quick_user.read(),
+        &editor.quick_command.read(),
+        &editor.quick_identity.read(),
+        &editor.quick_jump.read(),
+        &editor.quick_proxy.read(),
+        *editor.quick_auto_trust.read(),
+    ) {
+        Ok(target) => match open_quick_session(target, terminal_id) {
+            Ok(session) => {
+                editor.action_error.set(None);
+                session_error.set(None);
+                editor.pane.set(EditorPane::Workspace);
+                editor.show_side_panel.set(false);
+                open_session.set(Some(session));
+            }
+            Err(message) => {
+                open_session.set(None);
+                session_error.set(Some(message));
+            }
+        },
+        Err(error) => editor.action_error.set(Some(error)),
+    }
 }
 
 fn open_add(mut editor: EditorState) {
