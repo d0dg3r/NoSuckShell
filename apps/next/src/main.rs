@@ -1,3 +1,4 @@
+mod hetzner;
 mod hosts;
 mod session;
 mod ssh_edit;
@@ -9,6 +10,7 @@ use std::time::Duration;
 
 use freya::prelude::*;
 use freya::terminal::{Terminal, TerminalHandle, TerminalId};
+use hetzner::HetznerState;
 use hosts::{HostList, load_host_list};
 use session::{host_key_changed, host_key_question_waiting, prepare_local_session, prepare_session};
 use ssh_edit::HostFields;
@@ -33,6 +35,12 @@ fn next_data_dir() -> PathBuf {
 struct StartupError(Option<String>);
 
 fn main() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Tokio runtime");
+    let _runtime = runtime.enter();
+
     let dir = next_data_dir();
     let error = match fs::create_dir_all(&dir) {
         Ok(()) => None,
@@ -53,6 +61,12 @@ fn main() {
                     .with_background(GROUND),
             ),
     );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SideView {
+    Hosts,
+    HetznerCloud,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -109,6 +123,18 @@ fn app() -> impl IntoElement {
         editing_alias: use_state(String::new),
         show_side_panel: use_state(|| false),
     };
+    let side_view = use_state(|| SideView::Hosts);
+    let hetzner_state = use_state(|| hetzner::load_state(&next_data_dir()));
+    let adding_project = use_state(|| false);
+    let project_name = use_state(String::new);
+    let project_token = use_state(String::new);
+    let editing_project = use_state(|| None::<String>);
+    let removing_project = use_state(|| None::<String>);
+    let hetzner_servers = use_state(Vec::<hetzner::HetznerServer>::new);
+    let hetzner_error = use_state(|| None::<String>);
+    let server_search = use_state(String::new);
+    let favorites_only = use_state(|| false);
+    let pending_power = use_state(|| None::<(String, String)>);
     let open_session = use_state(|| None::<OpenSession>);
     let session_error = use_state(|| None::<String>);
     let mut session_tick = use_state(|| 0_u64);
@@ -128,7 +154,25 @@ fn app() -> impl IntoElement {
             .expanded()
             .child(narrow_switcher(editor.show_side_panel))
             .child(if side_visible {
-                side_panel(editor, open_session, session_error, terminal_id).into_element()
+                side_panel(
+                    editor,
+                    side_view,
+                    hetzner_state,
+                    adding_project,
+                    project_name,
+                    project_token,
+                    editing_project,
+                    removing_project,
+                    hetzner_servers,
+                    hetzner_error,
+                    server_search,
+                    favorites_only,
+                    pending_power,
+                    open_session,
+                    session_error,
+                    terminal_id,
+                )
+                .into_element()
             } else {
                 workspace_pane(editor, open_session).into_element()
             })
@@ -138,6 +182,18 @@ fn app() -> impl IntoElement {
             .expanded()
             .child(side_panel(
                 editor,
+                side_view,
+                hetzner_state,
+                adding_project,
+                project_name,
+                project_token,
+                editing_project,
+                removing_project,
+                hetzner_servers,
+                hetzner_error,
+                server_search,
+                favorites_only,
+                pending_power,
                 open_session,
                 session_error,
                 terminal_id,
@@ -221,12 +277,25 @@ fn narrow_switcher(mut show_side_panel: State<bool>) -> impl IntoElement {
 
 fn side_panel(
     editor: EditorState,
+    mut side_view: State<SideView>,
+    hetzner_state: State<HetznerState>,
+    adding_project: State<bool>,
+    project_name: State<String>,
+    project_token: State<String>,
+    editing_project: State<Option<String>>,
+    removing_project: State<Option<String>>,
+    hetzner_servers: State<Vec<hetzner::HetznerServer>>,
+    hetzner_error: State<Option<String>>,
+    server_search: State<String>,
+    favorites_only: State<bool>,
+    pending_power: State<Option<(String, String)>>,
     open_session: State<Option<OpenSession>>,
     session_error: State<Option<String>>,
     terminal_id: TerminalId,
 ) -> impl IntoElement {
+    let view = *side_view.read();
     rect()
-        .width(Size::px(292.))
+        .width(Size::px(340.))
         .height(Size::fill())
         .background(SIDE)
         .a11y_role(AccessibilityRole::Group)
@@ -254,41 +323,514 @@ fn side_panel(
             rect()
                 .horizontal()
                 .width(Size::fill())
-                .padding(Gaps::new(8., 10., 4., 10.))
-                .main_align(Alignment::SpaceBetween)
-                .cross_align(Alignment::Center)
-                .child(label().text("Hosts").color(MUTED).font_size(12.))
+                .padding(Gaps::new(4., 8., 4., 8.))
                 .child(
                     Button::new()
                         .flat()
-                        .on_press(move |_| open_add(editor))
-                        .child(label().text("Add host").color(ACCENT).font_size(12.)),
+                        .on_press(move |_| side_view.set(SideView::Hosts))
+                        .child(
+                            label()
+                                .text("Hosts")
+                                .color(if view == SideView::Hosts {
+                                    ACCENT
+                                } else {
+                                    MUTED
+                                })
+                                .font_size(13.),
+                        ),
+                )
+                .child(
+                    Button::new()
+                        .flat()
+                        .on_press(move |_| {
+                            side_view.set(SideView::HetznerCloud);
+                            reload_hetzner_servers(hetzner_servers, hetzner_error);
+                        })
+                        .child(
+                            label()
+                                .text("Hetzner Cloud")
+                                .color(if view == SideView::HetznerCloud {
+                                    ACCENT
+                                } else {
+                                    MUTED
+                                })
+                                .font_size(13.),
+                        ),
                 ),
         )
-        .child(
-            rect().padding(Gaps::new(0., 10., 8., 10.)).child(
+        .child(match view {
+            SideView::Hosts => rect()
+                .width(Size::fill())
+                .height(Size::flex(1.))
+                .child(
+                    rect()
+                        .horizontal()
+                        .width(Size::fill())
+                        .padding(Gaps::new(8., 10., 4., 10.))
+                        .main_align(Alignment::SpaceBetween)
+                        .cross_align(Alignment::Center)
+                        .child(label().text("Hosts").color(MUTED).font_size(12.))
+                        .child(
+                            Button::new()
+                                .flat()
+                                .on_press(move |_| open_add(editor))
+                                .child(label().text("Add host").color(ACCENT).font_size(12.)),
+                        ),
+                )
+                .child(
+                    rect().padding(Gaps::new(0., 10., 8., 10.)).child(
+                        Button::new()
+                            .flat()
+                            .on_press(move |_| {
+                                start_local_session(
+                                    editor,
+                                    open_session,
+                                    session_error,
+                                    terminal_id,
+                                );
+                            })
+                            .child(label().text("Local session").color(ACCENT).font_size(12.)),
+                    ),
+                )
+                .child(
+                    rect().padding(Gaps::new(0., 10., 8., 10.)).child(
+                        Button::new()
+                            .flat()
+                            .on_press(move |_| open_raw(editor))
+                            .child(label().text("Edit SSH config").color(ACCENT).font_size(12.)),
+                    ),
+                )
+                .child(host_rows(
+                    editor,
+                    open_session,
+                    session_error,
+                    terminal_id,
+                ))
+                .into_element(),
+            SideView::HetznerCloud => hetzner_panel(
+                hetzner_state,
+                adding_project,
+                project_name,
+                project_token,
+                editing_project,
+                removing_project,
+                hetzner_servers,
+                hetzner_error,
+                server_search,
+                favorites_only,
+                pending_power,
+            )
+            .into_element(),
+        })
+}
+
+fn hetzner_panel(
+    mut hetzner_state: State<HetznerState>,
+    mut adding_project: State<bool>,
+    mut project_name: State<String>,
+    mut project_token: State<String>,
+    mut editing_project: State<Option<String>>,
+    mut removing_project: State<Option<String>>,
+    hetzner_servers: State<Vec<hetzner::HetznerServer>>,
+    hetzner_error: State<Option<String>>,
+    server_search: State<String>,
+    mut favorites_only: State<bool>,
+    mut pending_power: State<Option<(String, String)>>,
+) -> impl IntoElement {
+    let state = hetzner_state.read().clone();
+    let adding = *adding_project.read();
+    let editing_id = editing_project.read().clone();
+    let removing_id = removing_project.read().clone();
+    let mut panel = rect()
+        .width(Size::fill())
+        .padding(Gaps::new_all(10.))
+        .child(label().text("Hetzner Cloud").color(TEXT).font_size(14.));
+
+    for project in &state.projects {
+        let project_id = project.id.clone();
+        let active_id = project.id.clone();
+        let remove_id = project.id.clone();
+        let project_name_value = project.name.clone();
+        let is_active = state.active_project_id.as_deref() == Some(project.id.as_str());
+        let mut project_block = rect().width(Size::fill()).child(
+            label()
+                .text(project.name.clone())
+                .color(TEXT)
+                .font_size(16.),
+        );
+        if is_active {
+            project_block = project_block.child(
+                label()
+                    .text(format!("Selected: {}", project.name))
+                    .color(TEXT)
+                    .font_size(14.),
+            );
+        } else {
+            project_block = project_block.child(
                 Button::new()
                     .flat()
                     .on_press(move |_| {
-                        start_local_session(editor, open_session, session_error, terminal_id);
+                        if let Ok(saved) = hetzner::set_active_project(&next_data_dir(), &active_id)
+                        {
+                            hetzner_state.set(saved);
+                            reload_hetzner_servers(hetzner_servers, hetzner_error);
+                        }
                     })
-                    .child(label().text("Local session").color(ACCENT).font_size(12.)),
+                    .child(label().text("Use this project").color(TEXT).font_size(14.)),
+            );
+        }
+        panel = panel.child(
+            project_block.child(
+                rect()
+                    .horizontal()
+                    .width(Size::fill())
+                    .child(
+                        Button::new()
+                            .flat()
+                            .on_press(move |_| {
+                                project_name.set(project_name_value.clone());
+                                project_token.set(String::new());
+                                editing_project.set(Some(project_id.clone()));
+                                adding_project.set(false);
+                                removing_project.set(None);
+                            })
+                            .child(label().text("Edit project").color(TEXT).font_size(14.)),
+                    )
+                    .child(
+                        Button::new()
+                            .flat()
+                            .on_press(move |_| {
+                                removing_project.set(Some(remove_id.clone()));
+                                editing_project.set(None);
+                                adding_project.set(false);
+                            })
+                            .child(label().text("Remove project").color(TEXT).font_size(14.)),
+                    ),
             ),
+        );
+    }
+
+    if let Some(id) = removing_id {
+        panel = panel
+            .child(
+                label()
+                    .text("Remove this project?")
+                    .color(TEXT)
+                    .font_size(14.),
+            )
+            .child(
+                Button::new()
+                    .on_press(move |_| removing_project.set(None))
+                    .child(label().text("Keep project").color(TEXT).font_size(14.)),
+            )
+            .child(
+                Button::new()
+                    .on_press(move |_| {
+                        if let Ok(saved) = hetzner::remove_project(&next_data_dir(), &id) {
+                            hetzner_state.set(saved);
+                            reload_hetzner_servers(hetzner_servers, hetzner_error);
+                        }
+                        removing_project.set(None);
+                    })
+                    .child(label().text("Confirm remove").color(TEXT).font_size(14.)),
+            );
+    }
+
+    panel = panel.child(
+        Button::new()
+            .on_press(move |_| adding_project.set(true))
+            .child(label().text("Add project").color(TEXT).font_size(13.)),
+    );
+
+    if adding || editing_id.is_some() {
+        panel = panel
+            .child(label().text("Project name").color(MUTED).font_size(12.))
+            .child(
+                Input::new(project_name)
+                    .placeholder("Project name")
+                    .width(Size::fill()),
+            )
+            .child(label().text("API token").color(MUTED).font_size(12.))
+            .child(
+                Input::new(project_token)
+                    .placeholder("API token")
+                    .mode(InputMode::new_password())
+                    .width(Size::fill()),
+            )
+            .child(
+                Button::new()
+                    .on_press(move |_| {
+                        let name = project_name.read().clone();
+                        let token = project_token.read().clone();
+                        let result = if let Some(id) = editing_project.read().clone() {
+                            hetzner::edit_project(&next_data_dir(), &id, &name, &token)
+                        } else {
+                            hetzner::add_project(&next_data_dir(), &name, &token)
+                        };
+                        if let Ok(saved) = result {
+                            hetzner_state.set(saved);
+                            project_name.set(String::new());
+                            project_token.set(String::new());
+                            adding_project.set(false);
+                            editing_project.set(None);
+                            reload_hetzner_servers(hetzner_servers, hetzner_error);
+                        }
+                    })
+                    .child(label().text("Save").color(TEXT).font_size(13.)),
+            );
+    }
+
+    if let Some(message) = hetzner_error.read().clone() {
+        panel = panel.child(label().text(message).color(TEXT).font_size(13.));
+    }
+
+    panel = panel
+        .child(label().text("Search servers").color(TEXT).font_size(14.))
+        .child(
+            Input::new(server_search)
+                .placeholder("Search servers")
+                .width(Size::fill()),
         )
         .child(
-            rect().padding(Gaps::new(0., 10., 8., 10.)).child(
+            Button::new()
+                .on_press(move |_| reload_hetzner_servers(hetzner_servers, hetzner_error))
+                .child(label().text("Refresh servers").color(TEXT).font_size(14.)),
+        )
+        .child(
+            Button::new()
+                .on_press(move |_| {
+                    let next = !*favorites_only.read();
+                    favorites_only.set(next);
+                })
+                .child(
+                    label()
+                        .text(if *favorites_only.read() {
+                            "Show all servers"
+                        } else {
+                            "Favorites only"
+                        })
+                        .color(TEXT)
+                        .font_size(14.),
+                ),
+        );
+
+    let query = server_search.read().trim().to_lowercase();
+    let only_favorites = *favorites_only.read();
+    for server in hetzner_servers.read().iter() {
+        if !query.is_empty() && !server.name.to_lowercase().contains(&query) {
+            continue;
+        }
+        if only_favorites && !hetzner::is_favorite(&state, &server.id) {
+            continue;
+        }
+        let server_id = server.id.clone();
+        let favorite = hetzner::is_favorite(&state, &server.id);
+        let running = server.status == "running";
+        let mut server_block = rect()
+            .width(Size::fill())
+            .child(
+                label()
+                    .text(format!("{} {}", server.name, server.status))
+                    .color(TEXT)
+                    .font_size(15.),
+            )
+            .child(
+                label()
+                    .text(format!("{} {}", server.ipv4, server.ipv6))
+                    .color(TEXT)
+                    .font_size(13.),
+            )
+            .child(
+                label()
+                    .text(format!(
+                        "{} {} {} {}",
+                        server.server_type, server.cpu, server.memory, server.disk
+                    ))
+                    .color(TEXT)
+                    .font_size(13.),
+            )
+            .child(
+                label()
+                    .text(format!("{} {}", server.datacenter, server.image))
+                    .color(TEXT)
+                    .font_size(13.),
+            )
+            .child(
                 Button::new()
                     .flat()
-                    .on_press(move |_| open_raw(editor))
-                    .child(label().text("Edit SSH config").color(ACCENT).font_size(12.)),
-            ),
-        )
-        .child(host_rows(
-            editor,
-            open_session,
-            session_error,
-            terminal_id,
-        ))
+                    .on_press(move |_| {
+                        if let Ok(saved) = hetzner::toggle_favorite(&next_data_dir(), &server_id) {
+                            hetzner_state.set(saved);
+                        }
+                    })
+                    .child(
+                        label()
+                            .text(if favorite {
+                                "Remove favorite"
+                            } else {
+                                "Mark favorite"
+                            })
+                            .color(TEXT)
+                            .font_size(14.),
+                    ),
+            );
+        if running {
+            server_block = server_block
+                .child(power_button(
+                    "Shutdown server",
+                    server.id.clone(),
+                    "shutdown",
+                    false,
+                    pending_power,
+                    hetzner_servers,
+                    hetzner_error,
+                ))
+                .child(power_button(
+                    "Stop server",
+                    server.id.clone(),
+                    "poweroff",
+                    true,
+                    pending_power,
+                    hetzner_servers,
+                    hetzner_error,
+                ))
+                .child(power_button(
+                    "Reboot server",
+                    server.id.clone(),
+                    "reboot",
+                    false,
+                    pending_power,
+                    hetzner_servers,
+                    hetzner_error,
+                ))
+                .child(power_button(
+                    "Reset server",
+                    server.id.clone(),
+                    "reset",
+                    true,
+                    pending_power,
+                    hetzner_servers,
+                    hetzner_error,
+                ));
+        } else {
+            server_block = server_block.child(power_button(
+                "Start server",
+                server.id.clone(),
+                "poweron",
+                false,
+                pending_power,
+                hetzner_servers,
+                hetzner_error,
+            ));
+        }
+        panel = panel.child(server_block);
+    }
+
+    if let Some((server_id, action)) = pending_power.read().clone() {
+        let question = if action == "reset" {
+            "Reset this server?"
+        } else {
+            "Stop this server?"
+        };
+        let confirm = if action == "reset" {
+            "Confirm reset"
+        } else {
+            "Confirm stop"
+        };
+        panel = panel
+            .child(label().text(question).color(TEXT).font_size(14.))
+            .child(
+                Button::new()
+                    .on_press(move |_| pending_power.set(None))
+                    .child(
+                        label()
+                            .text("Keep server running")
+                            .color(TEXT)
+                            .font_size(14.),
+                    ),
+            )
+            .child(
+                Button::new()
+                    .on_press(move |_| {
+                        run_server_action(
+                            server_id.clone(),
+                            action.clone(),
+                            hetzner_servers,
+                            hetzner_error,
+                        );
+                        pending_power.set(None);
+                    })
+                    .child(label().text(confirm).color(TEXT).font_size(14.)),
+            );
+    }
+
+    ScrollView::new()
+        .width(Size::fill())
+        .height(Size::flex(1.))
+        .child(panel)
+}
+
+fn power_button(
+    title: &'static str,
+    server_id: String,
+    action: &'static str,
+    ask_first: bool,
+    mut pending_power: State<Option<(String, String)>>,
+    servers: State<Vec<hetzner::HetznerServer>>,
+    error: State<Option<String>>,
+) -> impl IntoElement {
+    Button::new()
+        .flat()
+        .on_press(move |_| {
+            if ask_first {
+                pending_power.set(Some((server_id.clone(), action.to_string())));
+                return;
+            }
+            run_server_action(server_id.clone(), action.to_string(), servers, error);
+        })
+        .child(label().text(title).color(TEXT).font_size(14.))
+}
+
+fn reload_hetzner_servers(
+    mut servers: State<Vec<hetzner::HetznerServer>>,
+    mut error: State<Option<String>>,
+) {
+    spawn_in_window(async move {
+        let result = tokio::task::spawn_blocking(|| hetzner::list_servers(&next_data_dir())).await;
+        match result {
+            Ok(Ok(loaded)) => {
+                servers.set(loaded);
+                error.set(None);
+            }
+            Ok(Err(message)) => {
+                servers.set(Vec::new());
+                error.set(Some(message));
+            }
+            Err(_) => {
+                servers.set(Vec::new());
+                error.set(Some("Hetzner servers could not be loaded.".to_string()));
+            }
+        }
+    });
+}
+
+fn run_server_action(
+    server_id: String,
+    action: String,
+    servers: State<Vec<hetzner::HetznerServer>>,
+    mut error: State<Option<String>>,
+) {
+    spawn_in_window(async move {
+        let result = tokio::task::spawn_blocking(move || {
+            hetzner::server_action(&next_data_dir(), &server_id, &action)
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => reload_hetzner_servers(servers, error),
+            Ok(Err(message)) => error.set(Some(message)),
+            Err(_) => error.set(Some("The Hetzner server action failed.".to_string())),
+        }
+    });
 }
 
 fn host_rows(
