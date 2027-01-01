@@ -1,7 +1,3 @@
-use std::fs;
-use std::path::Path;
-
-use crate::hosts::chosen_ssh_directory;
 use crate::session::QuickConnectTarget;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -12,10 +8,12 @@ pub enum QuickConnectMode {
 }
 
 pub fn default_user() -> String {
-    let Ok(ssh_dir) = chosen_ssh_directory() else {
+    let Some(data) = dirs::data_local_dir() else {
         return String::new();
     };
-    read_default_user(&ssh_dir)
+    crate::metadata::load_metadata(&data.join("NoSuckShell Next"))
+        .map(|store| store.default_user.trim().to_string())
+        .unwrap_or_default()
 }
 
 pub fn parse_request(
@@ -139,28 +137,3 @@ fn parse_port(raw: &str) -> Result<u16, String> {
     Ok(port as u16)
 }
 
-fn read_default_user(ssh_dir: &Path) -> String {
-    let path = metadata_path(ssh_dir);
-    let Ok(raw) = fs::read_to_string(path) else {
-        return String::new();
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return String::new();
-    };
-    value
-        .get("defaultUser")
-        .and_then(|user| user.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string()
-}
-
-fn metadata_path(ssh_dir: &Path) -> std::path::PathBuf {
-    if let Some(data) = dirs::data_local_dir() {
-        let next = data.join("NoSuckShell Next").join("nosuckshell.metadata.json");
-        if next.is_file() {
-            return next;
-        }
-    }
-    ssh_dir.join("nosuckshell.metadata.json")
-}

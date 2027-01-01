@@ -736,6 +736,16 @@ fn quick_connect_starts_a_session_to_the_typed_address_and_leaves_the_ssh_config
         !chosen.join("nosuckshell.metadata.json").exists(),
         "quick connect does not create host metadata"
     );
+    let metadata = app
+        .home
+        .data_home()
+        .join("NoSuckShell Next")
+        .join("host-metadata.json");
+    let metadata_text = fs::read_to_string(&metadata).unwrap_or_default();
+    assert!(
+        !metadata_text.contains("127.0.0.1"),
+        "quick connect does not create host metadata, got: {metadata_text}"
+    );
     let listed = accessibility_names(pid);
     assert!(
         !listed.lines().any(|line| line.starts_with("list item:") && line.contains("127.0.0.1")),
@@ -875,11 +885,10 @@ fn wizard_smart_form_and_command_can_each_start_the_same_kind_of_session() {
 fn an_empty_user_uses_the_default_user_when_one_is_set() {
     let _accessibility = AccessibilitySession::enable();
     let home = IsolatedHome::new();
-    fs::write(
-        home.ssh_dir().join("nosuckshell.metadata.json"),
-        "{\"defaultUser\":\"casey\"}",
-    )
-    .expect("default user");
+    let data = home.data_home().join("NoSuckShell Next");
+    fs::create_dir_all(&data).expect("next data directory");
+    fs::write(data.join("host-metadata.json"), "{\"defaultUser\":\"casey\"}")
+        .expect("default user");
     let log = home.path().join("ssh-argv");
     let path = recording_ssh(&home.path().join("bin"), &log);
     let app = start_app_with_path(home, Some(&path));
@@ -980,6 +989,25 @@ fn a_typed_address_that_matches_a_saved_host_stays_its_own_session() {
     assert!(
         !argv.split_whitespace().any(|arg| arg == "harbor"),
         "a matching saved host does not turn quick connect into that alias, got: {argv}"
+    );
+    let metadata = app
+        .home
+        .data_home()
+        .join("NoSuckShell Next")
+        .join("host-metadata.json");
+    let metadata_text = fs::read_to_string(&metadata).unwrap_or_default();
+    let recorded = serde_json::from_str::<serde_json::Value>(&metadata_text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("hosts")
+                .and_then(|hosts| hosts.get("harbor"))
+                .and_then(|host| host.get("lastUsedAt"))
+                .cloned()
+        });
+    assert!(
+        recorded.is_none() || recorded == Some(serde_json::Value::Null),
+        "quick connect does not record last use for a matching saved host, got: {metadata_text}"
     );
 }
 
