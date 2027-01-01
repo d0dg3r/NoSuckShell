@@ -949,17 +949,23 @@ fn hetzner_inventory_can_be_searched_favorited_filtered_and_refreshed() {
     assert!(searched, "search keeps the matching server, got: {text}");
 
     // After a search, the first Webone is the text still in the search field.
-    click_label(pid, "webone");
-    let cleared = Command::new("wtype")
-        .args(["-M", "ctrl", "a", "-m", "ctrl", "-k", "BackSpace"])
-        .status()
-        .expect("clear search");
-    assert!(cleared.success(), "clear the server search");
-    thread::sleep(Duration::from_millis(200));
-    let both = wait_until(Duration::from_secs(4), || {
-        text = visible_text(pid);
-        text.contains("webone") && text.contains("offbox")
-    });
+    // A busy machine can focus the field after the keys were sent, so clear it again if needed.
+    let mut both = false;
+    for _ in 0..3 {
+        click_label(pid, "webone");
+        let cleared = Command::new("wtype")
+            .args(["-M", "ctrl", "a", "-m", "ctrl", "-k", "BackSpace"])
+            .status()
+            .expect("clear search");
+        assert!(cleared.success(), "clear the server search");
+        both = wait_until(Duration::from_secs(4), || {
+            text = visible_text(pid);
+            text.contains("webone") && text.contains("offbox")
+        });
+        if both {
+            break;
+        }
+    }
     assert!(both, "clearing search shows both servers, got: {text}");
 
     click_last_label(pid, "markfavorite");

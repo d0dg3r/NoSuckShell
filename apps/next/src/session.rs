@@ -9,6 +9,7 @@ use freya::terminal::{TerminalBackend, TerminalError, TerminalOutput};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 
 use crate::hosts::{chosen_ssh_directory, platform_ssh_directory};
+use crate::identity::{resolve_session, SessionOverrides};
 
 const CONNECT_TIMEOUT_SECS: u32 = 3;
 
@@ -23,14 +24,19 @@ pub struct QuickConnectTarget {
     pub auto_trust: bool,
 }
 
-enum SessionLaunch {
-    Saved { alias: String },
+enum SessionKind {
     Quick(QuickConnectTarget),
-    Local { shell: PathBuf },
+    Ssh {
+        alias: String,
+        overrides: SessionOverrides,
+    },
+    Local {
+        shell: PathBuf,
+    },
 }
 
 pub struct SessionBackend {
-    launch: SessionLaunch,
+    kind: SessionKind,
     writer: Option<Box<dyn Write + Send>>,
     master: Option<Box<dyn MasterPty + Send>>,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
@@ -53,13 +59,18 @@ impl Drop for SessionBackend {
 
 impl TerminalBackend for SessionBackend {
     fn start(&mut self, output: TerminalOutput) -> Result<(), TerminalError> {
-        let command = match &self.launch {
-            SessionLaunch::Saved { .. } | SessionLaunch::Quick(_) => {
+        let command = match &self.kind {
+            SessionKind::Ssh { alias, overrides } => {
                 let ssh = resolve_ssh().map_err(TerminalError::StartError)?;
                 let ssh_dir = chosen_ssh_directory().map_err(TerminalError::StartError)?;
-                ssh_command(&ssh, &ssh_dir, &self.launch)
+                ssh_command(&ssh, &ssh_dir, alias, overrides)
             }
-            SessionLaunch::Local { shell } => local_shell_command(shell),
+            SessionKind::Quick(target) => {
+                let ssh = resolve_ssh().map_err(TerminalError::StartError)?;
+                let ssh_dir = chosen_ssh_directory().map_err(TerminalError::StartError)?;
+                quick_command(&ssh, &ssh_dir, target)
+            }
+            SessionKind::Local { shell } => local_shell_command(shell),
         };
         let pair = native_pty_system()
             .openpty(PtySize {
@@ -134,9 +145,11 @@ impl TerminalBackend for SessionBackend {
 pub fn prepare_session(alias: &str) -> Result<SessionBackend, String> {
     resolve_ssh()?;
     chosen_ssh_directory()?;
+    let overrides = resolve_session(alias)?;
     Ok(SessionBackend {
-        launch: SessionLaunch::Saved {
+        kind: SessionKind::Ssh {
             alias: alias.to_string(),
+            overrides,
         },
         writer: None,
         master: None,
@@ -145,11 +158,12 @@ pub fn prepare_session(alias: &str) -> Result<SessionBackend, String> {
     })
 }
 
+/// A session to a typed address. No host binding applies.
 pub fn prepare_quick_session(target: QuickConnectTarget) -> Result<SessionBackend, String> {
     resolve_ssh()?;
     chosen_ssh_directory()?;
     Ok(SessionBackend {
-        launch: SessionLaunch::Quick(target),
+        kind: SessionKind::Quick(target),
         writer: None,
         master: None,
         child: None,
@@ -160,7 +174,7 @@ pub fn prepare_quick_session(target: QuickConnectTarget) -> Result<SessionBacken
 pub fn prepare_local_session() -> Result<SessionBackend, String> {
     let shell = resolve_local_shell()?;
     Ok(SessionBackend {
-        launch: SessionLaunch::Local { shell },
+        kind: SessionKind::Local { shell },
         writer: None,
         master: None,
         child: None,
@@ -292,18 +306,12 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn ssh_command(ssh: &Path, ssh_dir: &Path, launch: &SessionLaunch) -> CommandBuilder {
+fn ssh_base_command(ssh: &Path, ssh_dir: &Path, policy: &str) -> CommandBuilder {
     let mut command = CommandBuilder::new(ssh);
     if platform_ssh_directory().as_deref() != Some(ssh_dir) {
         command.arg("-F");
         command.arg(ssh_dir.join("config"));
     }
-    let policy = match launch {
-        SessionLaunch::Saved { alias } => host_key_policy(ssh_dir, alias),
-        SessionLaunch::Quick(target) if target.auto_trust => "accept-new",
-        SessionLaunch::Quick(_) => "ask",
-        SessionLaunch::Local { .. } => "ask",
-    };
     command.arg("-o");
     command.arg(format!("StrictHostKeyChecking={policy}"));
     command.arg("-o");
@@ -315,39 +323,71 @@ fn ssh_command(ssh: &Path, ssh_dir: &Path, launch: &SessionLaunch) -> CommandBui
     command.arg(format!("ConnectTimeout={CONNECT_TIMEOUT_SECS}"));
     command.arg("-o");
     command.arg("ConnectionAttempts=1");
-    match launch {
-        SessionLaunch::Saved { alias } => {
-            command.arg(alias);
-        }
-        SessionLaunch::Local { .. } => {}
-        SessionLaunch::Quick(target) => {
-            if let Some(port) = target.port {
-                command.arg("-p");
-                command.arg(port.to_string());
-            }
-            if !target.identity_file.is_empty() {
-                command.arg("-i");
-                command.arg(&target.identity_file);
-                command.arg("-o");
-                command.arg("IdentitiesOnly=yes");
-            }
-            if !target.proxy_jump.is_empty() {
-                command.arg("-J");
-                command.arg(&target.proxy_jump);
-            } else if !target.proxy_command.is_empty() {
-                command.arg("-o");
-                command.arg(format!("ProxyCommand={}", target.proxy_command));
-            }
-            if target.user.is_empty() {
-                command.arg(&target.host);
-            } else {
-                command.arg(format!("{}@{}", target.user, target.host));
-            }
-        }
-    }
     command.env("TERM", "xterm-256color");
     // Keep password, passphrase, and host-key questions in the session view.
     command.env("SSH_ASKPASS_REQUIRE", "never");
+    command
+}
+
+fn quick_command(ssh: &Path, ssh_dir: &Path, target: &QuickConnectTarget) -> CommandBuilder {
+    let policy = if target.auto_trust { "accept-new" } else { "ask" };
+    let mut command = ssh_base_command(ssh, ssh_dir, policy);
+    if let Some(port) = target.port {
+        command.arg("-p");
+        command.arg(port.to_string());
+    }
+    if !target.identity_file.is_empty() {
+        command.arg("-i");
+        command.arg(&target.identity_file);
+        command.arg("-o");
+        command.arg("IdentitiesOnly=yes");
+    }
+    if !target.proxy_jump.is_empty() {
+        command.arg("-J");
+        command.arg(&target.proxy_jump);
+    } else if !target.proxy_command.is_empty() {
+        command.arg("-o");
+        command.arg(format!("ProxyCommand={}", target.proxy_command));
+    }
+    if target.user.is_empty() {
+        command.arg(&target.host);
+    } else {
+        command.arg(format!("{}@{}", target.user, target.host));
+    }
+    command
+}
+
+fn ssh_command(
+    ssh: &Path,
+    ssh_dir: &Path,
+    alias: &str,
+    overrides: &SessionOverrides,
+) -> CommandBuilder {
+    let mut command = ssh_base_command(ssh, ssh_dir, host_key_policy(ssh_dir, alias));
+    if let Some(user) = overrides.user.as_deref() {
+        command.arg("-o");
+        command.arg(format!("User={user}"));
+    }
+    if let Some(host_name) = overrides.host_name.as_deref() {
+        command.arg("-o");
+        command.arg(format!("HostName={host_name}"));
+    }
+    if let Some(identity) = overrides.identity_file.as_deref() {
+        command.arg("-i");
+        command.arg(identity);
+        if overrides.identities_only {
+            command.arg("-o");
+            command.arg("IdentitiesOnly=yes");
+        }
+    }
+    if let Some(jump) = overrides.proxy_jump.as_deref() {
+        command.arg("-o");
+        command.arg(format!("ProxyJump={jump}"));
+    } else if let Some(proxy) = overrides.proxy_command.as_deref() {
+        command.arg("-o");
+        command.arg(format!("ProxyCommand={proxy}"));
+    }
+    command.arg(alias);
     command
 }
 

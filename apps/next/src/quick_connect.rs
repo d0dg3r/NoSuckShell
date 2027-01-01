@@ -41,6 +41,10 @@ pub fn parse_request(
     } else {
         parsed_user
     };
+    // ssh would read a leading dash as an option.
+    if parsed.host.starts_with('-') || user.starts_with('-') {
+        return Err("Host and user cannot start with a dash.".to_string());
+    }
     Ok(QuickConnectTarget {
         host: parsed.host,
         user,
@@ -137,3 +141,17 @@ fn parse_port(raw: &str) -> Result<u16, String> {
     Ok(port as u16)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_typed_address_cannot_become_an_ssh_option() {
+        let parse = |host: &str, user: &str| {
+            parse_request(QuickConnectMode::Smart, host, user, "", "", "", "", false)
+        };
+        assert!(parse("-oProxyCommand=x", "me").is_err());
+        assert!(parse("harbor.example", "-oProxyCommand=x").is_err());
+        assert!(parse("harbor.example", "me").is_ok());
+    }
+}
