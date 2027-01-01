@@ -10,7 +10,7 @@ use std::time::Duration;
 use freya::prelude::*;
 use freya::terminal::{Terminal, TerminalHandle, TerminalId};
 use hosts::{HostList, load_host_list};
-use session::{host_key_changed, host_key_question_waiting, prepare_session};
+use session::{host_key_changed, host_key_question_waiting, prepare_local_session, prepare_session};
 use ssh_edit::HostFields;
 
 const GROUND: (u8, u8, u8) = (14, 18, 24);
@@ -269,6 +269,16 @@ fn side_panel(
             rect().padding(Gaps::new(0., 10., 8., 10.)).child(
                 Button::new()
                     .flat()
+                    .on_press(move |_| {
+                        start_local_session(editor, open_session, session_error, terminal_id);
+                    })
+                    .child(label().text("Local session").color(ACCENT).font_size(12.)),
+            ),
+        )
+        .child(
+            rect().padding(Gaps::new(0., 10., 8., 10.)).child(
+                Button::new()
+                    .flat()
                     .on_press(move |_| open_raw(editor))
                     .child(label().text("Edit SSH config").color(ACCENT).font_size(12.)),
             ),
@@ -395,6 +405,38 @@ fn connect_saved_host(
             session_error.set(Some(message));
         }
     }
+}
+
+fn start_local_session(
+    mut editor: EditorState,
+    mut open_session: State<Option<OpenSession>>,
+    mut session_error: State<Option<String>>,
+    terminal_id: TerminalId,
+) {
+    editor.pane.set(EditorPane::Workspace);
+    editor.show_side_panel.set(false);
+    match open_local_session(terminal_id) {
+        Ok(session) => {
+            session_error.set(None);
+            open_session.set(Some(session));
+        }
+        Err(message) => {
+            open_session.set(None);
+            session_error.set(Some(message));
+        }
+    }
+}
+
+fn open_local_session(terminal_id: TerminalId) -> Result<OpenSession, String> {
+    let backend = prepare_local_session()?;
+    let transcript = backend.transcript();
+    let handle = TerminalHandle::new(terminal_id, backend, None)
+        .map_err(|_| "The local shell could not be started.".to_string())?;
+    Ok(OpenSession {
+        alias: "Local session".to_string(),
+        handle,
+        transcript,
+    })
 }
 
 fn open_saved_host(alias: &str, terminal_id: TerminalId) -> Result<OpenSession, String> {
