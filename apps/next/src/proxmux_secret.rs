@@ -21,7 +21,18 @@ pub fn master_key(next_dir: &Path) -> Option<String> {
             return Some(trimmed);
         }
     }
-    let path = next_dir.join("master.key");
+    if let Some(secret) = read_key_file(&next_dir.join("master.key")) {
+        return Some(secret);
+    }
+    if let Some(secret) = read_key_file(&next_dir.join("nosuckshell.master.key")) {
+        return Some(secret);
+    }
+    // Until takeover copies the secret, the old key stays in the chosen SSH directory.
+    let ssh_dir = crate::hosts::ssh_directory().ok()?;
+    read_key_file(&ssh_dir.join("nosuckshell.master.key"))
+}
+
+fn read_key_file(path: &Path) -> Option<String> {
     let raw = fs::read_to_string(path).ok()?;
     let trimmed = raw.trim().to_string();
     if trimmed.is_empty() {
