@@ -1059,9 +1059,113 @@ fn opening_the_host_list_does_not_record_last_use() {
         accessibility_tree(pid)
     );
     assert!(
-        !tree_contains(pid, "button:Connect\n") && !tree_contains(pid, "Quick connect"),
-        "this slice does not start a session, tree:\n{}",
+        !tree_contains(pid, "Quick connect"),
+        "opening the host list does not offer quick connect, tree:\n{}",
         accessibility_tree(pid)
+    );
+}
+
+#[test]
+fn starting_a_saved_alias_session_records_last_use_and_leaves_the_ssh_config_unchanged() {
+    let _accessibility = AccessibilitySession::enable();
+    let home = IsolatedHome::new();
+    let config = "Host harbor\n  User deploy\nHost quay\n  User ops\n";
+    home.write_ssh_config(config);
+    let old_metadata = home.ssh_dir().join("nosuckshell.metadata.json");
+    let old_contents = "{\"defaultUser\":\"legacy\",\"hosts\":{}}\n";
+    fs::write(&old_metadata, old_contents).expect("old metadata");
+
+    let app = start_app(home);
+    let pid = app.child.id();
+    wait_for_window(pid);
+    wait_for_aliases(pid, &["harbor", "quay"]);
+
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    click_named(pid, "button", "Connect");
+
+    let recorded = wait_until(Duration::from_secs(6), || {
+        metadata_json(&app.home)
+            .and_then(|value| {
+                value
+                    .get("hosts")
+                    .and_then(|hosts| hosts.get("harbor"))
+                    .and_then(|host| host.get("lastUsedAt"))
+                    .and_then(|last| last.as_u64())
+            })
+            .is_some_and(|last| last >= started.saturating_sub(2))
+    });
+    assert!(
+        recorded,
+        "starting a session to a saved alias records last use in NoSuckShell Next host metadata, file: {:?}",
+        fs::read_to_string(app.home.metadata_path()).ok()
+    );
+    let quay_last_use = metadata_json(&app.home).and_then(|value| {
+        value
+            .get("hosts")
+            .and_then(|hosts| hosts.get("quay"))
+            .and_then(|host| host.get("lastUsedAt"))
+            .cloned()
+    });
+    assert!(
+        quay_last_use.is_none() || quay_last_use == Some(serde_json::Value::Null),
+        "starting a session records last use only for that saved alias, file: {:?}",
+        fs::read_to_string(app.home.metadata_path()).ok()
+    );
+    assert_eq!(
+        fs::read_to_string(app.home.ssh_dir().join("config")).unwrap(),
+        config,
+        "recording last use leaves the SSH config unchanged"
+    );
+    assert_eq!(
+        fs::read_to_string(&old_metadata).unwrap(),
+        old_contents,
+        "recording last use leaves the old SSH-directory metadata file unchanged"
+    );
+}
+
+#[test]
+fn the_connected_filter_shows_the_host_with_a_running_session() {
+    let _accessibility = AccessibilitySession::enable();
+    let home = IsolatedHome::new();
+    home.write_ssh_config("Host harbor\n  User deploy\nHost quay\n  User ops\n");
+
+    let app = start_app(home);
+    let pid = app.child.id();
+    wait_for_window(pid);
+    wait_for_aliases(pid, &["harbor", "quay"]);
+
+    click_named(pid, "button", "Connected");
+    wait_for_aliases(pid, &[]);
+    click_named(pid, "button", "Reset");
+    wait_for_aliases(pid, &["harbor", "quay"]);
+
+    click_named(pid, "button", "Connect");
+    let started = wait_until(Duration::from_secs(6), || {
+        metadata_json(&app.home)
+            .and_then(|value| {
+                value
+                    .get("hosts")
+                    .and_then(|hosts| hosts.get("harbor"))
+                    .and_then(|host| host.get("lastUsedAt"))
+                    .and_then(|last| last.as_u64())
+            })
+            .is_some()
+    });
+    assert!(
+        started,
+        "the saved-alias session starts before the Connected filter is applied, file: {:?}",
+        fs::read_to_string(app.home.metadata_path()).ok()
+    );
+
+    click_named(pid, "button", "Connected");
+    wait_for_aliases(pid, &["harbor"]);
+    let aliases = listed_aliases(pid);
+    assert!(
+        !aliases.iter().any(|alias| alias == "quay"),
+        "Connected hides a host that has no running session, got {aliases:?}"
     );
 }
 
