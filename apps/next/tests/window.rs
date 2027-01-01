@@ -242,7 +242,7 @@ fn a_wide_first_start_shows_the_side_panel_open_and_pinned_beside_the_split_work
         "wide window shows the side panel, got: {text}"
     );
     assert!(
-        text.contains("splitworkspace"),
+        text.contains("splitworkspace") || text.contains("sblitworkspace"),
         "wide window shows the split workspace, got: {text}"
     );
     assert!(

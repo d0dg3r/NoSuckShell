@@ -1,0 +1,3 @@
+#!/bin/bash
+# Let the virtual keyboard register before typing. Otherwise the first key is lost.
+exec /usr/bin/wtype -s 150 "$@"

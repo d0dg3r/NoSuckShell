@@ -641,7 +641,7 @@ fn turning_broadcast_off_clears_the_targets_and_a_restart_starts_with_broadcast_
     turn_on_broadcast(pid);
 
     let selected = wait_until(Duration::from_secs(8), || {
-        activate_control(pid, "Set as broadcast target")
+        activate_control(pid, "Set target")
     });
     assert!(selected, "select the origin session as a broadcast target");
     let counted = wait_until(Duration::from_secs(4), || {
@@ -687,7 +687,7 @@ fn turning_broadcast_off_clears_the_targets_and_a_restart_starts_with_broadcast_
 
 fn select_origin_as_target(pid: u32) {
     let selected = wait_until(Duration::from_secs(8), || {
-        activate_control(pid, "Set as broadcast target")
+        activate_control(pid, "Set target")
     });
     assert!(selected, "select the origin session as a broadcast target");
     let counted = wait_until(Duration::from_secs(4), || {
@@ -996,4 +996,202 @@ fn walk_for_broadcast_state(dir: &Path) -> Vec<String> {
         }
     }
     found
+}
+
+/// Each session writes what it receives to its own file: `1` for the first session, `2` for the next.
+const RECORDING: &str = "n=1; while ! mkdir \"$HOME/open-$n\" 2>/dev/null; do n=$((n+1)); done\n\
+    echo $$ > \"$HOME/pid-$n\"; : > \"$HOME/got-$n\"\n";
+const RECORD_LINES: &str =
+    "while IFS= read -r line; do printf '%s\\n' \"$line\" >> \"$HOME/got-$n\"; done\n";
+
+fn write_script(path: &Path, body: &str) {
+    fs::write(path, format!("#!/bin/sh\n{body}")).expect("stand-in");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("stand-in mode");
+}
+
+fn received(home: &IsolatedHome, session: usize) -> String {
+    fs::read_to_string(home.path().join(format!("got-{session}"))).unwrap_or_default()
+}
+
+fn wait_for_received(home: &IsolatedHome, session: usize, wanted: &str) {
+    let arrived = wait_until(Duration::from_secs(8), || received(home, session) == wanted);
+    assert!(
+        arrived,
+        "session {session} receives {wanted:?}, got: {:?}",
+        received(home, session)
+    );
+}
+
+fn press(pid: u32, name: &str) {
+    let pressed = wait_until(Duration::from_secs(8), || activate_control(pid, name));
+    assert!(pressed, "press {name}");
+}
+
+fn wait_for_targets(pid: u32, count: usize) {
+    let shown = wait_until(Duration::from_secs(4), || {
+        control_is_reachable(pid, &format!("Targets {count}"))
+    });
+    assert!(shown, "{count} targets are shown");
+}
+
+/// Local sessions side by side. The last one has the keyboard.
+fn start_recording_sessions(home: &IsolatedHome, count: usize) -> (RunningApp, u32) {
+    let shell = home.path().join("recording-shell");
+    write_script(&shell, &format!("{RECORDING}{RECORD_LINES}"));
+    let app = start_app(home, Some(shell.to_str().unwrap()));
+    let pid = app.child.id();
+    wait_for_window(pid);
+    start_local_session(pid);
+    for session in 1..=count {
+        let open = wait_until(Duration::from_secs(8), || {
+            home.path().join(format!("got-{session}")).exists()
+        });
+        assert!(open, "session {session} is open");
+        if session < count {
+            press(pid, "Split");
+        }
+    }
+    thread::sleep(Duration::from_millis(400));
+    (app, pid)
+}
+
+#[test]
+fn typing_reaches_the_target_and_the_origin_only_when_it_is_a_target() {
+    let _accessibility = AccessibilitySession::enable();
+    let home = IsolatedHome::new();
+    let (_app, pid) = start_recording_sessions(&home, 2);
+
+    press(pid, "Turn on broadcast");
+    type_session_line(pid, "origin");
+    wait_for_received(&home, 2, "origin\n");
+    assert_eq!(received(&home, 1), "", "without a target the input stays on the origin");
+
+    // The first pane offers the first control.
+    press(pid, "Set target");
+    wait_for_targets(pid, 1);
+    type_session_line(pid, "target");
+    wait_for_received(&home, 1, "target\n");
+    assert_eq!(received(&home, 2), "origin\n", "the origin is no target");
+
+    press(pid, "All visible");
+    wait_for_targets(pid, 2);
+    type_session_line(pid, "both");
+    wait_for_received(&home, 1, "target\nboth\n");
+    wait_for_received(&home, 2, "origin\nboth\n");
+
+    press(pid, "Turn off broadcast");
+    wait_for_targets(pid, 0);
+    type_session_line(pid, "off");
+    wait_for_received(&home, 2, "origin\nboth\noff\n");
+    assert_eq!(received(&home, 1), "target\nboth\n", "broadcast is off");
+}
+
+#[test]
+fn a_paste_reaches_the_target_without_control_characters() {
+    let _accessibility = AccessibilitySession::enable();
+    let home = IsolatedHome::new();
+    let (_app, pid) = start_recording_sessions(&home, 2);
+    press(pid, "Turn on broadcast");
+    press(pid, "Set target");
+    wait_for_targets(pid, 1);
+    let copied = Command::new("sh")
+        .args(["-c", "printf 'paste\\001clean\\033\\n' | wl-copy"])
+        .status()
+        .expect("copy paste text");
+    assert!(copied.success(), "copy paste text");
+    focus_window(pid);
+    thread::sleep(Duration::from_millis(200));
+    let pasted = Command::new("wtype")
+        .args(["-M", "ctrl", "-M", "shift", "v", "-m", "shift", "-m", "ctrl"])
+        .status()
+        .expect("paste");
+    assert!(pasted.success(), "paste into the origin");
+    wait_for_received(&home, 1, "pasteclean\n");
+    assert_eq!(received(&home, 2), "", "the origin is no target");
+}
+
+#[test]
+fn a_duplicate_is_no_target_and_a_closed_session_is_none_any_longer() {
+    let _accessibility = AccessibilitySession::enable();
+    let home = IsolatedHome::new();
+    let (_app, pid) = start_recording_sessions(&home, 1);
+    press(pid, "Turn on broadcast");
+    press(pid, "Set target");
+    wait_for_targets(pid, 1);
+    press(pid, "Split");
+    let open = wait_until(Duration::from_secs(8), || home.path().join("got-2").exists());
+    assert!(open, "the duplicate is open");
+    wait_for_targets(pid, 1);
+    thread::sleep(Duration::from_millis(400));
+    type_session_line(pid, "source");
+    wait_for_received(&home, 1, "source\n");
+    assert_eq!(received(&home, 2), "", "the duplicate is no target");
+
+    press(pid, "Close session");
+    wait_for_targets(pid, 0);
+}
+
+#[test]
+fn a_failed_target_is_shown_and_the_others_still_receive() {
+    let _accessibility = AccessibilitySession::enable();
+    let home = IsolatedHome::new();
+    let (_app, pid) = start_recording_sessions(&home, 3);
+    press(pid, "Turn on broadcast");
+    press(pid, "All visible");
+    wait_for_targets(pid, 3);
+    let first = fs::read_to_string(home.path().join("pid-1")).expect("first session");
+    let ended = Command::new("kill").arg(first.trim()).status().expect("kill");
+    assert!(ended.success(), "end the first session");
+    thread::sleep(Duration::from_millis(500));
+
+    type_session_line(pid, "others");
+    wait_for_received(&home, 2, "others\n");
+    wait_for_received(&home, 3, "others\n");
+    wait_for_targets(pid, 2);
+    assert!(
+        control_is_reachable(pid, "Broadcast could not send input to Local session."),
+        "the failure stays visible"
+    );
+}
+
+#[test]
+fn trust_host_answers_only_the_session_that_asked() {
+    let _accessibility = AccessibilitySession::enable();
+    let home = IsolatedHome::new();
+    fs::write(
+        home.path().join(".ssh/config"),
+        "Host harbor\n  HostName 127.0.0.1\n  User joe\n",
+    )
+    .expect("ssh config");
+    let bin = home.path().join("bin");
+    fs::create_dir_all(&bin).expect("stand-in directory");
+    write_script(
+        &bin.join("ssh"),
+        &format!(
+            "{RECORDING}printf 'ED25519 key fingerprint is SHA256:abc.\\nContinue (yes/no)? '\n{RECORD_LINES}"
+        ),
+    );
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let app = start_app_with_path(&home, Some(&path), None);
+    let pid = app.child.id();
+    wait_for_text(pid, "harbor");
+    let started = wait_until(Duration::from_secs(8), || {
+        activate_host_action(pid, "harbor", "Connect")
+    });
+    assert!(started, "start the saved host harbor");
+    wait_for_session_text(pid, "trusthost");
+    press(pid, "Split");
+    let open = wait_until(Duration::from_secs(8), || home.path().join("got-2").exists());
+    assert!(open, "the second session asks too");
+    press(pid, "Turn on broadcast");
+    press(pid, "All visible");
+    wait_for_targets(pid, 2);
+
+    press(pid, "Trust host");
+    wait_for_received(&home, 1, "yes\n");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(received(&home, 2), "", "the other session still asks");
+    press(pid, "Trust host");
+    wait_for_received(&home, 2, "yes\n");
+    assert_eq!(received(&home, 1), "yes\n", "the first session is not answered twice");
 }

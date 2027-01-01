@@ -61,11 +61,22 @@ fn window_text(pid: u32) -> String {
         .expect("pad the window capture");
     assert!(pad.success() && padded.is_file(), "pad the window capture");
     let scaled = scale_for_ocr(&padded, pid);
-    let ocr = Command::new("tesseract")
-        .args([scaled.to_str().unwrap(), "stdout", "--psm", "6"])
-        .output()
-        .expect("tesseract");
-    String::from_utf8_lossy(&ocr.stdout).into_owned()
+    // The side panel is read on its own. Text of the split workspace next to it garbles its lines.
+    let mut text = String::new();
+    for area in ["760x0+0+0", "0x0+0+0"] {
+        let part = scaled.with_extension("part.png");
+        let crop = Command::new("magick")
+            .args([scaled.to_str().unwrap(), "-crop", area, "+repage", part.to_str().unwrap()])
+            .status()
+            .expect("crop the window capture");
+        assert!(crop.success(), "crop the window capture");
+        let ocr = Command::new("tesseract")
+            .args([part.to_str().unwrap(), "stdout", "--psm", "6"])
+            .output()
+            .expect("tesseract");
+        text.push_str(&String::from_utf8_lossy(&ocr.stdout));
+    }
+    text
 }
 
 const OCR_SCALE: i32 = 2;
@@ -227,8 +238,15 @@ fn capture_window(pid: u32) -> PathBuf {
 }
 
 fn ocr_words(shot: &Path) -> Vec<(String, i32, i32, i32, i32)> {
+    // Every clicked control is in the side panel.
+    let panel = shot.with_extension("panel.png");
+    let crop = Command::new("magick")
+        .args([shot.to_str().unwrap(), "-crop", "760x0+0+0", "+repage", panel.to_str().unwrap()])
+        .status()
+        .expect("crop the window capture");
+    assert!(crop.success(), "crop the window capture");
     let output = Command::new("tesseract")
-        .args([shot.to_str().unwrap(), "stdout", "--psm", "6", "tsv"])
+        .args([panel.to_str().unwrap(), "stdout", "--psm", "6", "tsv"])
         .output()
         .expect("tesseract tsv");
     let text = String::from_utf8_lossy(&output.stdout);
@@ -949,17 +967,23 @@ fn hetzner_inventory_can_be_searched_favorited_filtered_and_refreshed() {
     assert!(searched, "search keeps the matching server, got: {text}");
 
     // After a search, the first Webone is the text still in the search field.
-    click_label(pid, "webone");
-    let cleared = Command::new("wtype")
-        .args(["-M", "ctrl", "a", "-m", "ctrl", "-k", "BackSpace"])
-        .status()
-        .expect("clear search");
-    assert!(cleared.success(), "clear the server search");
-    thread::sleep(Duration::from_millis(200));
-    let both = wait_until(Duration::from_secs(4), || {
-        text = visible_text(pid);
-        text.contains("webone") && text.contains("offbox")
-    });
+    // A busy machine can focus the field after the keys were sent, so clear it again if needed.
+    let mut both = false;
+    for _ in 0..3 {
+        click_label(pid, "webone");
+        let cleared = Command::new("wtype")
+            .args(["-M", "ctrl", "a", "-m", "ctrl", "-k", "BackSpace"])
+            .status()
+            .expect("clear search");
+        assert!(cleared.success(), "clear the server search");
+        both = wait_until(Duration::from_secs(4), || {
+            text = visible_text(pid);
+            text.contains("webone") && text.contains("offbox")
+        });
+        if both {
+            break;
+        }
+    }
     assert!(both, "clearing search shows both servers, got: {text}");
 
     click_last_label(pid, "markfavorite");
