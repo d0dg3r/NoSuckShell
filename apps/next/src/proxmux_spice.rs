@@ -181,7 +181,7 @@ fn viewer_search_dirs() -> Vec<PathBuf> {
     {
         for key in ["ProgramFiles", "ProgramFiles(x86)"] {
             if let Some(root) = std::env::var_os(key) {
-                dirs.push(PathBuf::from(root).join("VirtViewer").join("bin"));
+                dirs.push(PathBuf::from(&root).join("VirtViewer").join("bin"));
                 dirs.push(PathBuf::from(root).join("virt-viewer").join("bin"));
             }
         }

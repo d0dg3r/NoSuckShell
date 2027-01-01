@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=NoSuckShell Next
+Comment=SSH manager (preview of the Rust rewrite)
+Exec=nosuckshell-next
+Icon=nosuckshell-next
+Terminal=false
+Categories=Network;RemoteAccess;
+StartupWMClass=nosuckshell-next

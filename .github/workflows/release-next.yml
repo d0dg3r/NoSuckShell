@@ -1,0 +1,159 @@
+name: Release NoSuckShell Next
+
+# Builds the Rust rewrite from a tag such as next-v0.1.0-alpha.1. The release appears only when the
+# packages for Linux, macOS, and Windows exist. It never becomes "Latest" before cutover.
+on:
+  push:
+    tags:
+      - "next-v*"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-next-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_PACKAGER_VERSION: 0.11.8
+  NFPM_VERSION: 2.49.2
+
+jobs:
+  validate:
+    name: Validate version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' apps/next/Cargo.toml | head -1)
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+\.[0-9]+)?$ ]]; then
+            echo "Unsupported version in apps/next/Cargo.toml: $VERSION" >&2; exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "next-v$VERSION" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match version $VERSION in apps/next/Cargo.toml" >&2; exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  linux:
+    name: Linux packages
+    needs: validate
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev libfontconfig1-dev libfreetype6-dev \
+            libegl1-mesa-dev libgl1-mesa-dev libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev
+      - name: Install nfpm
+        run: |
+          set -euo pipefail
+          base=https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION
+          file=nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz
+          curl -sSfLO "$base/$file"
+          curl -sSfL "$base/checksums.txt" | grep " $file\$" | sha256sum -c -
+          sudo tar xzf "$file" -C /usr/local/bin nfpm
+      - name: Unit tests
+        run: cargo test -p nosuckshell-next --bin nosuckshell-next
+      - name: Build packages
+        run: scripts/next-release/package-linux.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: next-linux
+          if-no-files-found: error
+          path: target/next-packages/*
+
+  macos:
+    name: macOS package (Apple Silicon)
+    needs: validate
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install "cargo-packager@$CARGO_PACKAGER_VERSION" --locked
+      - run: cargo build --release -p nosuckshell-next
+      - working-directory: apps/next
+        run: cargo packager --release -f dmg
+      - uses: actions/upload-artifact@v7
+        with:
+          name: next-macos
+          if-no-files-found: error
+          path: target/next-packages/*.dmg
+
+  windows:
+    name: Windows packages (x64)
+    needs: validate
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install "cargo-packager@$CARGO_PACKAGER_VERSION" --locked
+      - run: cargo build --release -p nosuckshell-next
+      - name: NSIS setup
+        working-directory: apps/next
+        run: cargo packager --release -f nsis
+      # An MSI version has only numbers, so 0.1.0-alpha.1 becomes 0.1.0-1 inside the package.
+      - name: MSI
+        working-directory: apps/next
+        run: |
+          set -euo pipefail
+          numeric=$(sed -E 's/-[a-z]+\.([0-9]+)$/-\1/' <<<"$VERSION")
+          sed -i "0,/^version = .*/s//version = \"$numeric\"/" Cargo.toml
+          cargo packager --release -f wix
+          for file in ../../target/next-packages/*.msi; do
+            mv "$file" "${file/_${numeric}_/_${VERSION}_}"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: next-windows
+          if-no-files-found: error
+          path: |
+            target/next-packages/*.exe
+            target/next-packages/*.msi
+
+  release:
+    name: Publish pre-release
+    if: github.ref_type == 'tag'
+    needs: [validate, linux, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: next-*
+          merge-multiple: true
+          path: packages
+      - name: Check packages and write checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd packages
+          for type in AppImage deb rpm pkg.tar.zst dmg exe msi; do
+            compgen -G "*.$type" >/dev/null || { echo "Missing package: $type" >&2; exit 1; }
+          done
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: NoSuckShell Next ${{ needs.validate.outputs.version }}
+          prerelease: true
+          make_latest: "false"
+          body: |
+            Preview of the Rust rewrite. It installs beside NoSuckShell and does not replace it. The packages are unsigned.
+
+            See [docs/next-release-notes.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/next-release-notes.md) for what works and what is still missing. Check downloads with `SHA256SUMS`.
+          files: packages/*

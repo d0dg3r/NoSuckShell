@@ -891,6 +891,8 @@ fn runtime_key_path(key_id: &str) -> Option<PathBuf> {
 }
 
 fn restrict_dir_user_only(path: &Path) -> Result<(), String> {
+    #[cfg(not(unix))]
+    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -905,6 +907,8 @@ fn restrict_dir_user_only(path: &Path) -> Result<(), String> {
 }
 
 fn restrict_user_only(path: &Path) -> Result<(), String> {
+    #[cfg(not(unix))]
+    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

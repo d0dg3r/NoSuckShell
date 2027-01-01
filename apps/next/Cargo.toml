@@ -1,6 +1,6 @@
 [package]
 name = "nosuckshell-next"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 edition = "2024"
 license = "MIT"
 description = "NoSuckShell Next desktop app"
@@ -25,6 +25,13 @@ tokio = { version = "=1.55.0", features = ["io-util", "macros", "net", "rt-multi
 tokio-native-tls = "0.3"
 tokio-tungstenite = "0.29"
 
+# Packages link OpenSSL statically, because the distributions ship different versions of it.
+[target.'cfg(target_os = "linux")'.dependencies]
+openssl = { version = "0.10", optional = true }
+
+[features]
+bundled-openssl = ["dep:openssl", "openssl/vendored"]
+
 [[bin]]
 name = "nosuckshell-next"
 path = "src/main.rs"
@@ -32,3 +39,22 @@ path = "src/main.rs"
 [dev-dependencies]
 serde_json = "1"
 tempfile = "3"
+
+# Packages for Linux, macOS, and Windows. They install beside the old app and share no file with it.
+[package.metadata.packager]
+product-name = "NoSuckShell Next"
+identifier = "dev.nosuckshell.next"
+description = "SSH manager (preview of the Rust rewrite)"
+homepage = "https://github.com/d0dg3r/NoSuckShell"
+license-file = "../../LICENSE"
+category = "DeveloperTool"
+out-dir = "../../target/next-packages"
+binaries-dir = "../../target/release"
+icons = [
+    "../desktop/src-tauri/icons/32x32.png",
+    "../desktop/src-tauri/icons/128x128.png",
+    "../desktop/src-tauri/icons/128x128@2x.png",
+    "../desktop/src-tauri/icons/icon.icns",
+    "../desktop/src-tauri/icons/icon.ico",
+]
+

@@ -191,3 +191,14 @@ Recommended next step:
 1. Add secrets for signing credentials.
 2. Add conditional signing steps in `.github/workflows/release.yml`.
 3. Verify signed artifacts on each platform before public rollout.
+
+## NoSuckShell Next
+
+The Rust rewrite in `apps/next` has its own releases until cutover. They use [`.github/workflows/release-next.yml`](../.github/workflows/release-next.yml) and are always pre-releases.
+
+1. Set `version` in `apps/next/Cargo.toml`, for example `0.1.0-alpha.2`.
+2. Update [next-release-notes.md](next-release-notes.md).
+3. Run `scripts/next-gui-tests/run.sh`. The workflow runs only the unit tests.
+4. Push the tag `next-v<version>`. It must match the version in `Cargo.toml`.
+
+Start the workflow by hand on a branch to build the packages without a release. `scripts/next-release/package-linux.sh` builds the Linux packages locally; run it on Ubuntu 22.04, or the packages need a newer glibc.
