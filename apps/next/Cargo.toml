@@ -7,8 +7,9 @@ description = "NoSuckShell Next desktop app"
 
 [dependencies]
 dirs = "6"
-freya = "=0.5.4"
+freya = { version = "=0.5.4", features = ["terminal"] }
 glob = "0.3"
+portable-pty = "0.9"
 serde_json = "1"
 
 [[bin]]

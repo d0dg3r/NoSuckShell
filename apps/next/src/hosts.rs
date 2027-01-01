@@ -17,6 +17,17 @@ pub struct ListedHost {
     pub favorite: bool,
 }
 
+pub fn chosen_ssh_directory() -> Result<PathBuf, String> {
+    let Some(home) = dirs::home_dir() else {
+        return Err("The SSH directory choice could not be read.".to_string());
+    };
+    chosen_ssh_dir(&home)
+}
+
+pub fn platform_ssh_directory() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".ssh"))
+}
+
 pub fn load_host_list() -> HostList {
     let Some(home) = dirs::home_dir() else {
         return HostList {
