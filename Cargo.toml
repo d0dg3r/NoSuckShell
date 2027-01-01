@@ -3,5 +3,5 @@
 # `cargo build -p src-tauri` from this root.
 [workspace]
 resolver = "2"
-members = ["services/license-server", "apps/desktop/src-tauri"]
+members = ["services/license-server", "apps/desktop/src-tauri", "apps/next"]
 default-members = ["services/license-server"]

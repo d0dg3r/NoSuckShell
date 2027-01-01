@@ -1,0 +1,18 @@
+[package]
+name = "nosuckshell-next"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "NoSuckShell Next desktop app"
+
+[dependencies]
+dirs = "6"
+freya = "=0.5.4"
+
+[[bin]]
+name = "nosuckshell-next"
+path = "src/main.rs"
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
