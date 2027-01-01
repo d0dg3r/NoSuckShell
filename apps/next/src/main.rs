@@ -4,13 +4,15 @@ mod ssh_edit;
 
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use freya::clipboard::Clipboard;
 use freya::prelude::*;
-use freya::terminal::{Terminal, TerminalHandle, TerminalId};
+use freya::terminal::{SelectionType, Terminal, TerminalHandle, TerminalId, TerminalMouseButton};
 use hosts::{HostList, load_host_list};
-use session::{host_key_changed, host_key_question_waiting, prepare_session};
+use session::{host_key_changed, host_key_question_waiting, prepare_session, sanitize_paste};
 use ssh_edit::HostFields;
 
 const GROUND: (u8, u8, u8) = (14, 18, 24);
@@ -111,6 +113,7 @@ fn app() -> impl IntoElement {
     };
     let open_session = use_state(|| None::<OpenSession>);
     let session_error = use_state(|| None::<String>);
+    let primary_selection = use_state(String::new);
     let mut session_tick = use_state(|| 0_u64);
     let terminal_id = use_hook(TerminalId::new);
     let _ = session_tick.read();
@@ -130,7 +133,7 @@ fn app() -> impl IntoElement {
             .child(if side_visible {
                 side_panel(editor, open_session, session_error, terminal_id).into_element()
             } else {
-                workspace_pane(editor, open_session).into_element()
+                workspace_pane(editor, open_session, primary_selection).into_element()
             })
     } else {
         rect()
@@ -142,7 +145,7 @@ fn app() -> impl IntoElement {
                 session_error,
                 terminal_id,
             ))
-            .child(workspace_pane(editor, open_session))
+            .child(workspace_pane(editor, open_session, primary_selection))
     };
 
     let startup = GlobalContexts::get().get_context::<StartupError>();
@@ -418,20 +421,28 @@ fn open_saved_host(alias: &str, terminal_id: TerminalId) -> Result<OpenSession, 
 fn workspace_pane(
     editor: EditorState,
     open_session: State<Option<OpenSession>>,
+    primary_selection: State<String>,
 ) -> impl IntoElement {
     match *editor.pane.read() {
-        EditorPane::Workspace => split_workspace(open_session).into_element(),
+        EditorPane::Workspace => split_workspace(open_session, primary_selection).into_element(),
         EditorPane::Add | EditorPane::Edit => host_form(editor).into_element(),
         EditorPane::Raw => raw_editor(editor).into_element(),
     }
 }
 
-fn split_workspace(open_session: State<Option<OpenSession>>) -> impl IntoElement {
+fn split_workspace(
+    open_session: State<Option<OpenSession>>,
+    primary_selection: State<String>,
+) -> impl IntoElement {
     let session_focus = use_a11y();
+    let mut cell_size = use_state(|| (8.0_f32, 17.0_f32));
     let session = open_session.read().clone();
     let title = session
         .as_ref()
-        .map(|session| session.alias.clone())
+        .map(|session| match session.handle.cwd() {
+            Some(directory) => format!("{} — {}", session.alias, directory.display()),
+            None => session.alias.clone(),
+        })
         .unwrap_or_else(|| "Split workspace".to_string());
     let trust = session.as_ref().is_some_and(|session| {
         session
@@ -453,15 +464,62 @@ fn split_workspace(open_session: State<Option<OpenSession>>) -> impl IntoElement
         );
     if let Some(session) = session.clone() {
         let handle = session.handle.clone();
+        let paste_handle = handle.clone();
+        let move_handle = handle.clone();
+        let up_handle = handle.clone();
+        let key_up_handle = handle.clone();
         session_focus.request_focus();
         pane = pane.child(
             rect().expanded().child(
                 Terminal::new(session.handle.clone())
                     .font_family("DejaVu Sans Mono")
+                    .font_size(14.)
                     .a11y_id(session_focus)
                     .a11y_alt("Session view")
-                    .on_mouse_down(move |_| session_focus.request_focus())
+                    .a11y_focusable(true)
+                    .on_measured(move |(width, height): (f32, f32)| {
+                        cell_size.set((width.max(1.), height.max(1.)));
+                    })
+                    .on_mouse_move(move |event: Event<MouseEventData>| {
+                        remember_primary_selection(primary_selection);
+                        let (row, col) = cell_at(&event, *cell_size.read());
+                        move_handle.mouse_move(row, col);
+                    })
+                    .on_mouse_down(move |event: Event<MouseEventData>| {
+                        session_focus.request_focus();
+                        let (row, col) = cell_at(&event, *cell_size.read());
+                        if event.button == Some(MouseButton::Middle) {
+                            paste_primary(&paste_handle, &primary_selection.read());
+                            return;
+                        }
+                        paste_handle.mouse_down(
+                            row,
+                            col,
+                            terminal_button(event.button),
+                            SelectionType::Simple,
+                        );
+                    })
+                    .on_mouse_up(move |event: Event<MouseEventData>| {
+                        let (row, col) = cell_at(&event, *cell_size.read());
+                        up_handle.mouse_up(row, col, terminal_button(event.button));
+                        if let Some(text) = up_handle.get_selected_text() {
+                            publish_selection(&text);
+                        }
+                    })
+                    .on_key_up(move |event: Event<KeyboardEventData>| {
+                        if event.key == Key::Named(NamedKey::Shift) {
+                            key_up_handle.shift_pressed(false);
+                        }
+                    })
                     .on_key_down(move |event: Event<KeyboardEventData>| {
+                        if copy_shortcut(&event) {
+                            copy_selection(&handle);
+                            return;
+                        }
+                        if paste_shortcut(&event) {
+                            paste_clipboard(&handle);
+                            return;
+                        }
                         let _ = handle.write_key(&event.key, event.modifiers);
                     }),
             ),
@@ -511,6 +569,121 @@ fn split_workspace(open_session: State<Option<OpenSession>>) -> impl IntoElement
                 ),
         )
         .child(pane)
+}
+
+fn cell_at(event: &MouseEventData, cell: (f32, f32)) -> (f32, f32) {
+    let location = event.element_location;
+    (location.y as f32 / cell.1, location.x as f32 / cell.0)
+}
+
+fn terminal_button(button: Option<MouseButton>) -> TerminalMouseButton {
+    match button {
+        Some(MouseButton::Right) => TerminalMouseButton::Right,
+        Some(MouseButton::Middle) => TerminalMouseButton::Middle,
+        _ => TerminalMouseButton::Left,
+    }
+}
+
+fn copy_shortcut(event: &KeyboardEventData) -> bool {
+    let ctrl = event.modifiers.contains(Modifiers::CONTROL);
+    let shift = event.modifiers.contains(Modifiers::SHIFT);
+    let command = event.modifiers.contains(Modifiers::META);
+    match &event.key {
+        Key::Character(ch) if ch.eq_ignore_ascii_case("c") && ((ctrl && shift) || command) => true,
+        Key::Named(NamedKey::Insert) if ctrl && !shift => true,
+        _ => false,
+    }
+}
+
+fn copy_selection(handle: &TerminalHandle) {
+    if let Some(text) = handle.get_selected_text()
+        && !text.is_empty()
+    {
+        publish_selection(&text);
+    }
+}
+
+fn publish_selection(text: &str) {
+    let _ = Clipboard::set(text.to_string());
+    write_linux_selection(true, text);
+}
+
+fn write_linux_selection(primary: bool, text: &str) {
+    let mut command = Command::new("wl-copy");
+    if primary {
+        command.arg("--primary");
+    }
+    let Ok(mut child) = command.stdin(std::process::Stdio::piped()).spawn() else {
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    let _ = child.wait();
+}
+
+fn paste_shortcut(event: &KeyboardEventData) -> bool {
+    let ctrl = event.modifiers.contains(Modifiers::CONTROL);
+    let shift = event.modifiers.contains(Modifiers::SHIFT);
+    let command = event.modifiers.contains(Modifiers::META);
+    match &event.key {
+        Key::Character(ch) if ch.eq_ignore_ascii_case("v") && ((ctrl && shift) || command) => true,
+        Key::Named(NamedKey::Insert) if shift && !ctrl => true,
+        _ => false,
+    }
+}
+
+fn paste_clipboard(handle: &TerminalHandle) {
+    if let Some(text) = read_clipboard_text() {
+        paste_text(handle, &text);
+    }
+}
+
+fn remember_primary_selection(mut primary_selection: State<String>) {
+    if let Some(text) = read_linux_selection(true)
+        && !text.is_empty()
+    {
+        primary_selection.set(text);
+    }
+}
+
+fn paste_primary(handle: &TerminalHandle, cached: &str) {
+    let live = read_linux_selection(true);
+    let text = live
+        .filter(|text| !text.is_empty())
+        .or_else(|| (!cached.is_empty()).then(|| cached.to_string()))
+        .or_else(read_clipboard_text);
+    if let Some(text) = text {
+        paste_text(handle, &text);
+    }
+}
+
+fn paste_text(handle: &TerminalHandle, text: &str) {
+    let clean = sanitize_paste(text);
+    if !clean.is_empty() {
+        let _ = handle.paste(&clean);
+    }
+}
+
+fn read_clipboard_text() -> Option<String> {
+    if let Ok(text) = Clipboard::get() {
+        return Some(text);
+    }
+    read_linux_selection(false)
+}
+
+fn read_linux_selection(primary: bool) -> Option<String> {
+    let mut command = Command::new("wl-paste");
+    command.arg("-n");
+    if primary {
+        command.arg("-p");
+    }
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn host_form(editor: EditorState) -> impl IntoElement {

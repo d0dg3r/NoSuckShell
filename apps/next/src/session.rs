@@ -258,6 +258,30 @@ pub fn host_key_question_waiting(transcript: &str) -> bool {
     has_fingerprint && asks
 }
 
+/// Drop NUL and other control characters except newline, CR, and tab.
+/// A replacement character means the clipboard was not text, so nothing is pasted.
+pub fn sanitize_paste(input: &str) -> String {
+    if input.contains('\u{FFFD}') {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in input.chars() {
+        if ch == '\0' {
+            continue;
+        }
+        if ch == '\n' || ch == '\r' || ch == '\t' {
+            out.push(ch);
+            continue;
+        }
+        let code = ch as u32;
+        if code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code) {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 pub fn host_key_changed(transcript: &str) -> bool {
     let upper = transcript.to_ascii_uppercase();
     upper.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
