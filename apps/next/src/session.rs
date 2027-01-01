@@ -6,16 +6,25 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use freya::terminal::{TerminalBackend, TerminalError, TerminalOutput};
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 
 use crate::hosts::{chosen_ssh_directory, platform_ssh_directory};
-use crate::identity::{SessionOverrides, resolve_session};
+use crate::identity::{resolve_session, SessionOverrides};
 
 const CONNECT_TIMEOUT_SECS: u32 = 3;
 
+enum SessionKind {
+    Ssh {
+        alias: String,
+        overrides: SessionOverrides,
+    },
+    Local {
+        shell: PathBuf,
+    },
+}
+
 pub struct SessionBackend {
-    alias: String,
-    overrides: SessionOverrides,
+    kind: SessionKind,
     writer: Option<Box<dyn Write + Send>>,
     master: Option<Box<dyn MasterPty + Send>>,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
@@ -38,9 +47,14 @@ impl Drop for SessionBackend {
 
 impl TerminalBackend for SessionBackend {
     fn start(&mut self, output: TerminalOutput) -> Result<(), TerminalError> {
-        let ssh = resolve_ssh().map_err(TerminalError::StartError)?;
-        let ssh_dir = chosen_ssh_directory().map_err(TerminalError::StartError)?;
-        let command = ssh_command(&ssh, &ssh_dir, &self.alias, &self.overrides);
+        let command = match &self.kind {
+            SessionKind::Ssh { alias, overrides } => {
+                let ssh = resolve_ssh().map_err(TerminalError::StartError)?;
+                let ssh_dir = chosen_ssh_directory().map_err(TerminalError::StartError)?;
+                ssh_command(&ssh, &ssh_dir, alias, overrides)
+            }
+            SessionKind::Local { shell } => local_shell_command(shell),
+        };
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 24,
@@ -116,13 +130,97 @@ pub fn prepare_session(alias: &str) -> Result<SessionBackend, String> {
     chosen_ssh_directory()?;
     let overrides = resolve_session(alias)?;
     Ok(SessionBackend {
-        alias: alias.to_string(),
-        overrides,
+        kind: SessionKind::Ssh {
+            alias: alias.to_string(),
+            overrides,
+        },
         writer: None,
         master: None,
         child: None,
         transcript: Arc::new(Mutex::new(String::new())),
     })
+}
+
+pub fn prepare_local_session() -> Result<SessionBackend, String> {
+    let shell = resolve_local_shell()?;
+    Ok(SessionBackend {
+        kind: SessionKind::Local { shell },
+        writer: None,
+        master: None,
+        child: None,
+        transcript: Arc::new(Mutex::new(String::new())),
+    })
+}
+
+fn resolve_local_shell() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        return usual_windows_shell();
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(shell) = env::var("SHELL") {
+            let trimmed = shell.trim();
+            if !trimmed.is_empty() {
+                return Ok(PathBuf::from(trimmed));
+            }
+        }
+        if let Some(shell) = account_login_shell() {
+            return Ok(shell);
+        }
+        Ok(PathBuf::from("/bin/sh"))
+    }
+}
+
+#[cfg(windows)]
+fn usual_windows_shell() -> Result<PathBuf, String> {
+    if let Ok(windir) = env::var("WINDIR") {
+        let powershell = PathBuf::from(&windir)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if powershell.is_file() {
+            return Ok(powershell);
+        }
+        let cmd = PathBuf::from(&windir).join("System32").join("cmd.exe");
+        if cmd.is_file() {
+            return Ok(cmd);
+        }
+    }
+    find_on_path("powershell")
+        .or_else(|| find_on_path("cmd"))
+        .ok_or_else(|| "The local shell was not found.".to_string())
+}
+
+#[cfg(not(windows))]
+fn account_login_shell() -> Option<PathBuf> {
+    let user = env::var("USER").or_else(|_| env::var("LOGNAME")).ok()?;
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    for line in passwd.lines() {
+        let mut fields = line.split(':');
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        if name != user {
+            continue;
+        }
+        let Some(shell) = fields.nth(5).map(str::trim) else {
+            continue;
+        };
+        if !shell.is_empty() {
+            return Some(PathBuf::from(shell));
+        }
+    }
+    None
+}
+
+fn local_shell_command(shell: &Path) -> CommandBuilder {
+    let mut command = CommandBuilder::new(shell);
+    #[cfg(not(windows))]
+    command.arg("-l");
+    command.env("TERM", "xterm-256color");
+    command
 }
 
 pub fn resolve_ssh() -> Result<PathBuf, String> {
@@ -242,41 +340,17 @@ fn ssh_option_path(path: &Path) -> String {
     }
 }
 
-fn host_key_policy(ssh_dir: &Path, alias: &str) -> &'static str {
-    let path = metadata_path(ssh_dir);
-    let Ok(raw) = fs::read_to_string(path) else {
+fn host_key_policy(_ssh_dir: &Path, alias: &str) -> &'static str {
+    let Some(data) = dirs::data_local_dir() else {
         return "ask";
     };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    let Ok(store) = crate::metadata::load_metadata(&data.join("NoSuckShell Next")) else {
         return "ask";
     };
-    let Some(host) = value.get("hosts").and_then(|hosts| hosts.get(alias)) else {
-        return "ask";
-    };
-    match host
-        .get("strictHostKeyPolicy")
-        .and_then(|policy| policy.as_str())
-    {
-        Some("accept-new") => "accept-new",
-        Some("no") => "ask",
-        Some("ask") => "ask",
-        _ if host.get("trustHostDefault").and_then(|flag| flag.as_bool()) == Some(true) => {
-            "accept-new"
-        }
-        _ => "ask",
+    match store.host(alias).host_key_policy {
+        crate::metadata::HostKeyPolicy::AcceptNew => "accept-new",
+        crate::metadata::HostKeyPolicy::Ask => "ask",
     }
-}
-
-fn metadata_path(ssh_dir: &Path) -> PathBuf {
-    if let Some(data) = dirs::data_local_dir() {
-        let next = data
-            .join("NoSuckShell Next")
-            .join("nosuckshell.metadata.json");
-        if next.is_file() {
-            return next;
-        }
-    }
-    ssh_dir.join("nosuckshell.metadata.json")
 }
 
 pub fn host_key_question_waiting(transcript: &str) -> bool {

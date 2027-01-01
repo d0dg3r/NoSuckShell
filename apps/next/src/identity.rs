@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use argon2::Argon2;
-use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use serde::{Deserialize, Serialize};
@@ -635,7 +635,11 @@ fn derive_key(passphrase: &str, salt: &[u8]) -> Result<[u8; 32], String> {
 }
 
 fn random_bytes<const N: usize>() -> [u8; N] {
-    rand::random::<[u8; N]>()
+    let mut bytes = [0_u8; N];
+    for byte in &mut bytes {
+        *byte = rand::random();
+    }
+    bytes
 }
 
 pub fn save_host_binding(
