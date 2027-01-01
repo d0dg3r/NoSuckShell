@@ -12,9 +12,9 @@ pub struct HostList {
 #[derive(Clone)]
 pub struct ListedHost {
     pub alias: String,
+    pub host_name: String,
     pub user: String,
-    pub last_use: String,
-    pub favorite: bool,
+    pub port: u16,
 }
 
 pub fn load_host_list() -> HostList {
@@ -104,6 +104,7 @@ fn collect_hosts(
         return Ok(());
     }
     let mut current_aliases: Vec<String> = Vec::new();
+    let mut ports_set: HashSet<String> = HashSet::new();
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -138,9 +139,9 @@ fn collect_hosts(
                 current_aliases.push(alias.to_string());
                 hosts.push(ListedHost {
                     alias: alias.to_string(),
+                    host_name: String::new(),
                     user: String::new(),
-                    last_use: "Never".to_string(),
-                    favorite: false,
+                    port: 22,
                 });
             }
             continue;
@@ -155,6 +156,27 @@ fn collect_hosts(
                 if let Some(host) = hosts.iter_mut().find(|host| host.alias == *alias) {
                     if host.user.is_empty() {
                         host.user = user.to_string();
+                    }
+                }
+            }
+        }
+        if let Some(host_name) = directive_value(trimmed, "hostname") {
+            let host_name = host_name.trim_matches('"');
+            for alias in &current_aliases {
+                if let Some(host) = hosts.iter_mut().find(|host| host.alias == *alias) {
+                    if host.host_name.is_empty() {
+                        host.host_name = host_name.to_string();
+                    }
+                }
+            }
+        }
+        if let Some(port) = directive_value(trimmed, "port") {
+            if let Ok(port) = port.parse::<u16>() {
+                for alias in &current_aliases {
+                    if ports_set.insert(alias.clone()) {
+                        if let Some(host) = hosts.iter_mut().find(|host| host.alias == *alias) {
+                            host.port = port;
+                        }
                     }
                 }
             }
