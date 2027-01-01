@@ -5,14 +5,18 @@ mod ssh_edit;
 
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use freya::clipboard::Clipboard;
 use freya::prelude::*;
 use freya::terminal::{Terminal, TerminalHandle, TerminalId};
 use hetzner::HetznerState;
 use hosts::{HostList, load_host_list};
-use session::{host_key_changed, host_key_question_waiting, prepare_local_session, prepare_session};
+use session::{
+    host_key_changed, host_key_question_waiting, prepare_local_session, prepare_session,
+};
 use ssh_edit::HostFields;
 
 const GROUND: (u8, u8, u8) = (14, 18, 24);
@@ -96,9 +100,18 @@ struct EditorState {
 
 #[derive(Clone)]
 struct OpenSession {
+    id: u64,
     alias: String,
     handle: TerminalHandle,
     transcript: Arc<Mutex<String>>,
+}
+
+#[derive(Clone, Copy)]
+struct BroadcastState {
+    on: State<bool>,
+    targets: State<Vec<u64>>,
+    failure: State<Option<String>>,
+    next_session_id: State<u64>,
 }
 
 fn app() -> impl IntoElement {
@@ -137,6 +150,12 @@ fn app() -> impl IntoElement {
     let pending_power = use_state(|| None::<(String, String)>);
     let open_session = use_state(|| None::<OpenSession>);
     let session_error = use_state(|| None::<String>);
+    let broadcast = BroadcastState {
+        on: use_state(|| false),
+        targets: use_state(Vec::<u64>::new),
+        failure: use_state(|| None::<String>),
+        next_session_id: use_state(|| 1_u64),
+    };
     let mut session_tick = use_state(|| 0_u64);
     let terminal_id = use_hook(TerminalId::new);
     let _ = session_tick.read();
@@ -171,10 +190,11 @@ fn app() -> impl IntoElement {
                     open_session,
                     session_error,
                     terminal_id,
+                    broadcast,
                 )
                 .into_element()
             } else {
-                workspace_pane(editor, open_session).into_element()
+                workspace_pane(editor, open_session, broadcast).into_element()
             })
     } else {
         rect()
@@ -197,8 +217,9 @@ fn app() -> impl IntoElement {
                 open_session,
                 session_error,
                 terminal_id,
+                broadcast,
             ))
-            .child(workspace_pane(editor, open_session))
+            .child(workspace_pane(editor, open_session, broadcast))
     };
 
     let startup = GlobalContexts::get().get_context::<StartupError>();
@@ -213,7 +234,8 @@ fn app() -> impl IntoElement {
         .or(editor.action_error.read().clone())
         .or(hosts.error.clone())
         .or(session_message)
-        .or(changed);
+        .or(changed)
+        .or(broadcast.failure.read().clone());
 
     rect()
         .expanded()
@@ -226,7 +248,119 @@ fn app() -> impl IntoElement {
                 .height(Size::flex(1.))
                 .child(body),
         )
+        .child(
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .background(GROUND)
+                .child(
+                    rect()
+                        .width(if narrow {
+                            Size::fill()
+                        } else {
+                            Size::px(340.)
+                        })
+                        .child(broadcast_bar(broadcast, open_session)),
+                ),
+        )
         .child(error_bar(error))
+}
+
+fn broadcast_bar(
+    mut broadcast: BroadcastState,
+    open_session: State<Option<OpenSession>>,
+) -> impl IntoElement {
+    let on = *broadcast.on.read();
+    let target_count = broadcast.targets.read().len();
+    let status = if on { "Broadcast on" } else { "Broadcast off" };
+    let targets = format!("Targets {target_count}");
+    let toggle = if on {
+        "Turn off broadcast"
+    } else {
+        "Turn on broadcast"
+    };
+    let session = open_session.read().clone();
+    let session_id = session.as_ref().map(|session| session.id);
+    let is_target =
+        session_id.is_some_and(|id| broadcast.targets.read().iter().any(|target| *target == id));
+    let target_action = if is_target {
+        "Clear broadcast target"
+    } else {
+        "Set as broadcast target"
+    };
+    rect()
+        .width(Size::fill())
+        .padding(Gaps::new(8., 10., 8., 10.))
+        .background(SIDE)
+        .a11y_role(AccessibilityRole::Group)
+        .a11y_alt(format!("{status}, {targets}"))
+        .child(label().text(status).color(TEXT).font_size(14.))
+        .child(
+            label()
+                .text(targets.clone())
+                .color(TEXT)
+                .font_size(14.)
+                .a11y_alt(targets),
+        )
+        .child(
+            Button::new()
+                .flat()
+                .on_press(move |_| {
+                    let next = !*broadcast.on.read();
+                    broadcast.on.set(next);
+                    if !next {
+                        broadcast.targets.set(Vec::new());
+                        broadcast.failure.set(None);
+                    }
+                })
+                .child(label().text(toggle).color(TEXT).font_size(14.)),
+        )
+        .child(
+            Button::new()
+                .flat()
+                .on_press(move |_| {
+                    let Some(id) = session_id else {
+                        return;
+                    };
+                    if !*broadcast.on.read() {
+                        return;
+                    }
+                    let mut targets = broadcast.targets.read().clone();
+                    if let Some(index) = targets.iter().position(|target| *target == id) {
+                        targets.remove(index);
+                    } else {
+                        targets.push(id);
+                    }
+                    broadcast.targets.set(targets);
+                })
+                .child(label().text(target_action).color(TEXT).font_size(14.)),
+        )
+        .child(
+            Button::new()
+                .flat()
+                .on_press(move |_| {
+                    if !*broadcast.on.read() {
+                        return;
+                    }
+                    let Some(id) = session_id else {
+                        return;
+                    };
+                    let mut targets = broadcast.targets.read().clone();
+                    if !targets.iter().any(|target| *target == id) {
+                        targets.push(id);
+                    }
+                    broadcast.targets.set(targets);
+                })
+                .child(label().text("All visible").color(TEXT).font_size(14.)),
+        )
+        .child(
+            Button::new()
+                .flat()
+                .on_press(move |_| {
+                    broadcast.targets.set(Vec::new());
+                })
+                .child(label().text("Clear targets").color(TEXT).font_size(14.)),
+        )
 }
 
 fn error_bar(message: Option<String>) -> impl IntoElement {
@@ -292,6 +426,7 @@ fn side_panel(
     open_session: State<Option<OpenSession>>,
     session_error: State<Option<String>>,
     terminal_id: TerminalId,
+    broadcast: BroadcastState,
 ) -> impl IntoElement {
     let view = *side_view.read();
     rect()
@@ -387,6 +522,7 @@ fn side_panel(
                                     open_session,
                                     session_error,
                                     terminal_id,
+                                    broadcast,
                                 );
                             })
                             .child(label().text("Local session").color(ACCENT).font_size(12.)),
@@ -405,6 +541,7 @@ fn side_panel(
                     open_session,
                     session_error,
                     terminal_id,
+                    broadcast,
                 ))
                 .into_element(),
             SideView::HetznerCloud => hetzner_panel(
@@ -838,6 +975,7 @@ fn host_rows(
     open_session: State<Option<OpenSession>>,
     session_error: State<Option<String>>,
     terminal_id: TerminalId,
+    broadcast: BroadcastState,
 ) -> impl IntoElement {
     let list = editor.hosts.read().clone();
     let mut rows = rect()
@@ -900,6 +1038,7 @@ fn host_rows(
                                             open_session,
                                             session_error,
                                             terminal_id,
+                                            broadcast,
                                             &alias,
                                         );
                                     })
@@ -930,20 +1069,21 @@ fn host_rows(
 
 fn connect_saved_host(
     mut editor: EditorState,
-    mut open_session: State<Option<OpenSession>>,
+    open_session: State<Option<OpenSession>>,
     mut session_error: State<Option<String>>,
     terminal_id: TerminalId,
+    broadcast: BroadcastState,
     alias: &str,
 ) {
     editor.pane.set(EditorPane::Workspace);
     editor.show_side_panel.set(false);
-    match open_saved_host(alias, terminal_id) {
+    match open_saved_host(alias, terminal_id, broadcast) {
         Ok(session) => {
             session_error.set(None);
-            open_session.set(Some(session));
+            replace_session(open_session, broadcast, Some(session));
         }
         Err(message) => {
-            open_session.set(None);
+            replace_session(open_session, broadcast, None);
             session_error.set(Some(message));
         }
     }
@@ -951,37 +1091,66 @@ fn connect_saved_host(
 
 fn start_local_session(
     mut editor: EditorState,
-    mut open_session: State<Option<OpenSession>>,
+    open_session: State<Option<OpenSession>>,
     mut session_error: State<Option<String>>,
     terminal_id: TerminalId,
+    broadcast: BroadcastState,
 ) {
     editor.pane.set(EditorPane::Workspace);
     editor.show_side_panel.set(false);
-    match open_local_session(terminal_id) {
+    match open_local_session(terminal_id, broadcast) {
         Ok(session) => {
             session_error.set(None);
-            open_session.set(Some(session));
+            replace_session(open_session, broadcast, Some(session));
         }
         Err(message) => {
-            open_session.set(None);
+            replace_session(open_session, broadcast, None);
             session_error.set(Some(message));
         }
     }
 }
 
-fn open_local_session(terminal_id: TerminalId) -> Result<OpenSession, String> {
+fn replace_session(
+    mut open_session: State<Option<OpenSession>>,
+    mut broadcast: BroadcastState,
+    session: Option<OpenSession>,
+) {
+    let previous = open_session.read().as_ref().map(|session| session.id);
+    if let Some(id) = previous {
+        let mut targets = broadcast.targets.read().clone();
+        targets.retain(|target| *target != id);
+        broadcast.targets.set(targets);
+    }
+    open_session.set(session);
+}
+
+fn next_session_id(mut broadcast: BroadcastState) -> u64 {
+    let id = *broadcast.next_session_id.read();
+    broadcast.next_session_id.set(id.wrapping_add(1).max(1));
+    id
+}
+
+fn open_local_session(
+    terminal_id: TerminalId,
+    broadcast: BroadcastState,
+) -> Result<OpenSession, String> {
     let backend = prepare_local_session()?;
     let transcript = backend.transcript();
     let handle = TerminalHandle::new(terminal_id, backend, None)
         .map_err(|_| "The local shell could not be started.".to_string())?;
     Ok(OpenSession {
+        id: next_session_id(broadcast),
         alias: "Local session".to_string(),
         handle,
         transcript,
     })
 }
 
-fn open_saved_host(alias: &str, terminal_id: TerminalId) -> Result<OpenSession, String> {
+fn open_saved_host(
+    alias: &str,
+    terminal_id: TerminalId,
+    broadcast: BroadcastState,
+) -> Result<OpenSession, String> {
     let backend = prepare_session(alias)?;
     let transcript = backend.transcript();
     let handle = TerminalHandle::new(terminal_id, backend, None).map_err(|error| {
@@ -993,6 +1162,7 @@ fn open_saved_host(alias: &str, terminal_id: TerminalId) -> Result<OpenSession, 
         }
     })?;
     Ok(OpenSession {
+        id: next_session_id(broadcast),
         alias: alias.to_string(),
         handle,
         transcript,
@@ -1002,15 +1172,19 @@ fn open_saved_host(alias: &str, terminal_id: TerminalId) -> Result<OpenSession, 
 fn workspace_pane(
     editor: EditorState,
     open_session: State<Option<OpenSession>>,
+    broadcast: BroadcastState,
 ) -> impl IntoElement {
     match *editor.pane.read() {
-        EditorPane::Workspace => split_workspace(open_session).into_element(),
+        EditorPane::Workspace => split_workspace(open_session, broadcast).into_element(),
         EditorPane::Add | EditorPane::Edit => host_form(editor).into_element(),
         EditorPane::Raw => raw_editor(editor).into_element(),
     }
 }
 
-fn split_workspace(open_session: State<Option<OpenSession>>) -> impl IntoElement {
+fn split_workspace(
+    open_session: State<Option<OpenSession>>,
+    broadcast: BroadcastState,
+) -> impl IntoElement {
     let session_focus = use_a11y();
     let session = open_session.read().clone();
     let title = session
@@ -1036,7 +1210,8 @@ fn split_workspace(open_session: State<Option<OpenSession>>) -> impl IntoElement
                 .alignment(BorderAlignment::Inner),
         );
     if let Some(session) = session.clone() {
-        let handle = session.handle.clone();
+        let origin = session.clone();
+        let origin_for_paste = session.clone();
         session_focus.request_focus();
         pane = pane.child(
             rect().expanded().child(
@@ -1046,7 +1221,17 @@ fn split_workspace(open_session: State<Option<OpenSession>>) -> impl IntoElement
                     .a11y_alt("Session view")
                     .on_mouse_down(move |_| session_focus.request_focus())
                     .on_key_down(move |event: Event<KeyboardEventData>| {
-                        let _ = handle.write_key(&event.key, event.modifiers);
+                        if is_paste_shortcut(&event.key, event.modifiers) {
+                            send_session_paste(&origin_for_paste, open_session, broadcast);
+                            return;
+                        }
+                        send_session_key(
+                            &origin,
+                            open_session,
+                            broadcast,
+                            &event.key,
+                            event.modifiers,
+                        );
                     }),
             ),
         );
@@ -1057,6 +1242,7 @@ fn split_workspace(open_session: State<Option<OpenSession>>) -> impl IntoElement
             rect().a11y_alt("Trust host").child(
                 Button::new()
                     .on_press(move |_| {
+                        // Trust host confirms only the session that asked.
                         if let Some(handle) = handle.as_ref() {
                             let _ = handle.write(b"yes\n");
                         }
@@ -1268,4 +1454,223 @@ fn finish_write(mut editor: EditorState, result: Result<(), String>) {
         }
         Err(error) => editor.action_error.set(Some(error)),
     }
+}
+
+fn is_paste_shortcut(key: &Key, modifiers: Modifiers) -> bool {
+    let paste_key = matches!(key, Key::Character(ch) if ch.eq_ignore_ascii_case("v"));
+    let insert = matches!(key, Key::Named(NamedKey::Insert));
+    (paste_key
+        && modifiers.contains(Modifiers::SHIFT)
+        && (modifiers.contains(Modifiers::CONTROL) || modifiers.contains(Modifiers::META)))
+        || (insert && modifiers.contains(Modifiers::SHIFT))
+}
+
+fn read_clipboard_text() -> Option<String> {
+    if let Ok(text) = Clipboard::get()
+        && !text.is_empty()
+    {
+        return Some(text);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let output = Command::new("wl-paste").arg("-n").output().ok()?;
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+fn sanitize_session_paste(input: &str) -> String {
+    if input.contains('\u{FFFD}') {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in input.chars() {
+        if ch == '\0' {
+            continue;
+        }
+        if ch == '\n' || ch == '\r' || ch == '\t' {
+            out.push(ch);
+            continue;
+        }
+        let cp = ch as u32;
+        if cp < 0x20 || cp == 0x7f || (0x80..=0x9f).contains(&cp) {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn broadcast_destinations(
+    origin: &OpenSession,
+    open_session: State<Option<OpenSession>>,
+    broadcast: BroadcastState,
+) -> Vec<OpenSession> {
+    let on = *broadcast.on.read();
+    let targets = broadcast.targets.read().clone();
+    if !on || targets.is_empty() {
+        return vec![origin.clone()];
+    }
+    let current = open_session.read().clone();
+    let mut destinations = Vec::new();
+    for id in targets {
+        if origin.id == id {
+            destinations.push(origin.clone());
+        } else if let Some(session) = current.as_ref()
+            && session.id == id
+        {
+            destinations.push(session.clone());
+        }
+    }
+    destinations
+}
+
+fn send_session_key(
+    origin: &OpenSession,
+    open_session: State<Option<OpenSession>>,
+    broadcast: BroadcastState,
+    key: &Key,
+    modifiers: Modifiers,
+) {
+    let destinations = broadcast_destinations(origin, open_session, broadcast);
+    let origin_receives = destinations.iter().any(|session| session.id == origin.id);
+    if origin_receives && destinations.len() == 1 {
+        let _ = origin.handle.write_key(key, modifiers);
+        return;
+    }
+
+    apply_origin_view_key(origin, key);
+    if matches!(key, Key::Named(NamedKey::Shift)) {
+        let _ = origin.handle.write_key(key, modifiers);
+        return;
+    }
+    let Some(bytes) = session_key_bytes(origin, key, modifiers) else {
+        return;
+    };
+    write_broadcast_bytes(&destinations, &bytes, broadcast);
+}
+
+fn send_session_paste(
+    origin: &OpenSession,
+    open_session: State<Option<OpenSession>>,
+    broadcast: BroadcastState,
+) {
+    let Some(text) = read_clipboard_text() else {
+        return;
+    };
+    let clean = sanitize_session_paste(&text);
+    if clean.is_empty() {
+        return;
+    }
+    let destinations = broadcast_destinations(origin, open_session, broadcast);
+    let mut failures = Vec::new();
+    for session in &destinations {
+        if session.handle.paste(&clean).is_err() {
+            failures.push(session.alias.clone());
+        }
+    }
+    show_broadcast_failures(failures, broadcast);
+}
+
+fn write_broadcast_bytes(destinations: &[OpenSession], bytes: &[u8], broadcast: BroadcastState) {
+    let mut failures = Vec::new();
+    for session in destinations {
+        if session.handle.write(bytes).is_err() {
+            failures.push(session.alias.clone());
+        }
+    }
+    show_broadcast_failures(failures, broadcast);
+}
+
+fn show_broadcast_failures(failures: Vec<String>, mut broadcast: BroadcastState) {
+    if failures.is_empty() {
+        broadcast.failure.set(None);
+        return;
+    }
+    let names = failures.join(", ");
+    broadcast
+        .failure
+        .set(Some(format!("Broadcast could not send input to {names}.")));
+}
+
+fn apply_origin_view_key(origin: &OpenSession, key: &Key) {
+    match key {
+        Key::Named(NamedKey::Home) => origin.handle.scroll(i32::MAX),
+        Key::Named(NamedKey::End) => {
+            if origin.handle.term().display_offset() != 0 {
+                origin.handle.scroll_to_bottom();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn session_key_bytes(origin: &OpenSession, key: &Key, modifiers: Modifiers) -> Option<Vec<u8>> {
+    let shift = modifiers.contains(Modifiers::SHIFT);
+    let ctrl = modifiers.contains(Modifiers::CONTROL);
+    let alt = modifiers.contains(Modifiers::ALT);
+    let modifier = || 1 + shift as u8 + (alt as u8) * 2 + (ctrl as u8) * 4;
+    Some(match key {
+        Key::Character(ch) if ctrl && ch.len() == 1 => vec![ch.as_bytes()[0] & 0x1f],
+        Key::Named(NamedKey::Enter) if shift || ctrl => {
+            format!("\x1b[13;{}u", modifier()).into_bytes()
+        }
+        Key::Named(NamedKey::Enter) => b"\r".to_vec(),
+        Key::Named(NamedKey::Backspace) if ctrl => vec![0x08],
+        Key::Named(NamedKey::Backspace) if alt => vec![0x1b, 0x7f],
+        Key::Named(NamedKey::Backspace) => vec![0x7f],
+        Key::Named(NamedKey::Delete) if alt || ctrl || shift => {
+            format!("\x1b[3;{}~", modifier()).into_bytes()
+        }
+        Key::Named(NamedKey::Delete) => b"\x1b[3~".to_vec(),
+        Key::Named(NamedKey::Tab) if shift => b"\x1b[Z".to_vec(),
+        Key::Named(NamedKey::Tab) => b"\t".to_vec(),
+        Key::Named(NamedKey::Escape) => vec![0x1b],
+        Key::Named(
+            dir @ (NamedKey::ArrowUp
+            | NamedKey::ArrowDown
+            | NamedKey::ArrowLeft
+            | NamedKey::ArrowRight),
+        ) => {
+            let ch = match dir {
+                NamedKey::ArrowUp => 'A',
+                NamedKey::ArrowDown => 'B',
+                NamedKey::ArrowRight => 'C',
+                NamedKey::ArrowLeft => 'D',
+                _ => unreachable!(),
+            };
+            if shift || ctrl {
+                format!("\x1b[1;{}{ch}", modifier()).into_bytes()
+            } else {
+                vec![0x1b, b'[', ch as u8]
+            }
+        }
+        Key::Named(NamedKey::Home) => {
+            if origin.handle.term().display_offset() != 0 {
+                return None;
+            }
+            if shift || ctrl {
+                format!("\x1b[1;{}H", modifier()).into_bytes()
+            } else {
+                b"\x1b[H".to_vec()
+            }
+        }
+        Key::Named(NamedKey::End) => {
+            if origin.handle.term().display_offset() != 0 {
+                return None;
+            }
+            if shift || ctrl {
+                format!("\x1b[1;{}F", modifier()).into_bytes()
+            } else {
+                b"\x1b[F".to_vec()
+            }
+        }
+        Key::Character(ch) => ch.as_bytes().to_vec(),
+        _ => return None,
+    })
 }
