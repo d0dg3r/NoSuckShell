@@ -3,6 +3,8 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use crate::ssh_edit::{self, HostFields};
+
 #[derive(Clone)]
 pub struct HostList {
     pub hosts: Vec<ListedHost>,
@@ -58,6 +60,37 @@ pub fn load_host_list() -> HostList {
             error: Some(error),
         },
     }
+}
+
+pub fn ssh_directory() -> Result<PathBuf, String> {
+    let Some(home) = dirs::home_dir() else {
+        return Err("The SSH config could not be read.".to_string());
+    };
+    chosen_ssh_dir(&home)
+}
+
+pub fn load_fields(alias: &str) -> Result<HostFields, String> {
+    ssh_edit::load_host_fields(&ssh_directory()?, alias)
+}
+
+pub fn save_fields(alias: &str, fields: &HostFields) -> Result<(), String> {
+    ssh_edit::save_host_fields(&ssh_directory()?, alias, fields)
+}
+
+pub fn add_host(fields: &HostFields) -> Result<(), String> {
+    ssh_edit::create_host(&ssh_directory()?, fields)
+}
+
+pub fn remove_host(alias: &str) -> Result<(), String> {
+    ssh_edit::delete_host(&ssh_directory()?, alias)
+}
+
+pub fn load_raw() -> Result<String, String> {
+    ssh_edit::load_raw_config(&ssh_directory()?)
+}
+
+pub fn save_raw(content: &str) -> Result<(), String> {
+    ssh_edit::save_raw_config(&ssh_directory()?, content)
 }
 
 fn chosen_ssh_dir(home: &Path) -> Result<PathBuf, String> {
