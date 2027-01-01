@@ -43,8 +43,7 @@ fn wait_for_window(pid: u32) -> serde_json::Value {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let stderr = fs::read_to_string("/tmp/nss-193-app.err").unwrap_or_default();
-        panic!("NoSuckShell Next window is open, pid {pid} alive {alive}, clients {clients}, stderr {stderr}");
+        panic!("NoSuckShell Next window is open, pid {pid} alive {alive}, clients {clients}");
     }
     found.expect("window")
 }

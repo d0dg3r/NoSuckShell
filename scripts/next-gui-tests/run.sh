@@ -21,6 +21,8 @@ RESULT=$(for binary in $BINARIES; do
   "$ROOT/$binary" --list 2>/dev/null | sed -n 's/: test$//p' | grep -E "${2:-.}" | sed "s#^#$binary $name #"
 done | xargs -r -P "$JOBS" -L1 bash -c '
   log="$LOGS/$1.${2//::/.}.log"
+  export SHOTS="${log%.log}.shots"
+  rm -rf "$SHOTS"
   if "$HERE/sandbox.sh" "$ROOT/$0" --exact "$2" >"$log" 2>&1 && grep -q "1 passed" "$log"; then
     echo "ok   $1 $2"
   else

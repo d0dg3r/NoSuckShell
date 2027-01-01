@@ -15,3 +15,6 @@ and `evdev`. The stand-ins in `bin/` and `python/` answer those calls inside tha
 
 The scripts need Linux with sway, dbus, grim, wtype, wl-clipboard, tesseract, ImageMagick, at-spi2, and
 Python GObject. Logs are in `target/next-gui-tests`.
+
+Each test has its own temporary directory, which is removed at the end. When a test fails, its
+pictures are kept next to its log in `target/next-gui-tests/<test>.shots`.
