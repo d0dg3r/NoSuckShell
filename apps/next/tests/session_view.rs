@@ -664,7 +664,8 @@ fn open_printed_session(home: IsolatedHome, banner: &str) -> RunningApp {
     let pid = app.child.id();
     wait_for_text(pid, "harbor");
     start_saved_host(pid, "harbor");
-    wait_for_text(pid, &banner.to_lowercase());
+    let shown: String = banner.chars().filter(char::is_ascii_alphanumeric).collect();
+    wait_for_text(pid, &shown.to_lowercase());
     app
 }
 
@@ -741,6 +742,15 @@ fn word_box(pid: u32, word: &str) -> (i32, i32, i32, i32) {
     panic!("session view shows the word {word}");
 }
 
+fn ydotool(args: &[&str]) {
+    let done = Command::new("ydotool")
+        .env("YDOTOOL_SOCKET", "/run/user/1000/.ydotool_socket")
+        .args(args)
+        .status()
+        .expect("move the mouse");
+    assert!(done.success(), "ydotool {args:?}");
+}
+
 fn drag_across(start: (i32, i32), end: (i32, i32)) {
     move_pointer(start.0, start.1);
     thread::sleep(Duration::from_millis(120));
@@ -751,10 +761,12 @@ fn drag_across(start: (i32, i32), end: (i32, i32)) {
         .expect("press the left button");
     assert!(down.success(), "press the left button");
     thread::sleep(Duration::from_millis(120));
-    let mid_x = (start.0 + end.0) / 2;
-    move_pointer(mid_x, start.1);
-    thread::sleep(Duration::from_millis(80));
-    move_pointer(end.0, end.1);
+    // Only real motion drags. Setting the pointer would only jump.
+    for step in 1..=6 {
+        let x = start.0 + (end.0 - start.0) * step / 6;
+        ydotool(&["mousemove", "-a", "-x", &x.to_string(), "-y", &end.1.to_string()]);
+        thread::sleep(Duration::from_millis(40));
+    }
     thread::sleep(Duration::from_millis(120));
     let up = Command::new("ydotool")
         .env("YDOTOOL_SOCKET", "/run/user/1000/.ydotool_socket")
@@ -787,6 +799,10 @@ fn selected_session_text_can_be_copied_and_pasted() {
     focus_window(pid);
     thread::sleep(Duration::from_millis(150));
     drag_across((start_x, start_y), (end_x, end_y));
+    let primary = wait_until(Duration::from_secs(4), || {
+        read_wl_paste(true).is_some_and(|text| text.to_lowercase().contains("selectcopy"))
+    });
+    assert!(primary, "the selection is ready for a middle click");
     set_clipboard("notselected");
     copy_with_ctrl_shift_c(pid);
     let mut copied = String::new();
@@ -1033,4 +1049,137 @@ fn the_session_view_shows_the_osc_7_working_directory() {
         shown,
         "the session view shows the OSC 7 working directory, got: {text}"
     );
+}
+
+/// A session that writes every byte it receives to `log`, after it printed `start`.
+fn open_raw_session(home: IsolatedHome, start: &str, log: &Path) -> RunningApp {
+    let chosen = home.path().join("chosen-ssh");
+    fs::create_dir_all(&chosen).expect("chosen ssh directory");
+    choose_ssh_directory(&home, &chosen);
+    write_saved_host(&chosen, "harbor", 22);
+    let path = write_ssh_standin(
+        &home.path().join("bin"),
+        &format!(
+            "#!/bin/sh\nstty raw -echo\nprintf '{start}RAWOPEN\\r\\n'\nexec cat > '{}'\n",
+            log.display()
+        ),
+    );
+    let app = start_app_with_path(home, Some(&path));
+    let pid = app.child.id();
+    wait_for_text(pid, "harbor");
+    start_saved_host(pid, "harbor");
+    wait_for_text(pid, "rawopen");
+    app
+}
+
+fn wait_for_bytes(log: &Path, wanted: &str) {
+    let mut received = String::new();
+    let arrived = wait_until(Duration::from_secs(6), || {
+        received = fs::read(log)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
+        received.contains(wanted)
+    });
+    assert!(arrived, "the session receives {wanted:?}, got {received:?}");
+}
+
+#[test]
+fn a_double_click_selects_a_word() {
+    let _accessibility = AccessibilitySession::enable();
+    let _clipboard = SavedClipboard::capture();
+    let home = IsolatedHome::new();
+    let app = open_printed_session(home, "FIRSTWORD SECONDWORD");
+    let pid = app.child.id();
+    float_window(pid);
+    thread::sleep(Duration::from_millis(200));
+    let (start_x, y, end_x, _) = word_box(pid, "SECONDWORD");
+    set_primary("notselected");
+    move_pointer((start_x + end_x) / 2, y);
+    thread::sleep(Duration::from_millis(150));
+    ydotool(&["click", "0xC0"]);
+    ydotool(&["click", "0xC0"]);
+    let mut selected = String::new();
+    let word = wait_until(Duration::from_secs(4), || {
+        selected = read_wl_paste(true).unwrap_or_default();
+        selected == "SECONDWORD"
+    });
+    assert!(word, "a double click selects the word, got {selected:?}");
+}
+
+#[test]
+fn the_mouse_wheel_scrolls_back_and_forth() {
+    let _accessibility = AccessibilitySession::enable();
+    let home = IsolatedHome::new();
+    let chosen = home.path().join("chosen-ssh");
+    fs::create_dir_all(&chosen).expect("chosen ssh directory");
+    choose_ssh_directory(&home, &chosen);
+    write_saved_host(&chosen, "harbor", 22);
+    let path = scrolling_ssh(&home.path().join("bin"));
+    let app = start_app_with_path(home, Some(&path));
+    let pid = app.child.id();
+    wait_for_text(pid, "harbor");
+    start_saved_host(pid, "harbor");
+    wait_for_text(pid, "latemark");
+    float_window(pid);
+    thread::sleep(Duration::from_millis(200));
+    point_at_session_view(pid);
+    ydotool(&["mousemove", "--wheel", "-x", "0", "-y", "20"]);
+    let scrolled = wait_until(Duration::from_secs(6), || {
+        !visible_text(pid).contains("latemark")
+    });
+    assert!(scrolled, "the wheel scrolls back");
+    ydotool(&["mousemove", "--wheel", "-x", "0", "-y", "-30"]);
+    wait_for_text(pid, "latemark");
+}
+
+#[test]
+fn a_program_that_asks_for_the_mouse_gets_clicks_and_the_wheel() {
+    let _accessibility = AccessibilitySession::enable();
+    let _clipboard = SavedClipboard::capture();
+    let home = IsolatedHome::new();
+    let log = home.path().join("session-in");
+    let app = open_raw_session(home, "\\033[?1000h\\033[?1006h", &log);
+    let pid = app.child.id();
+    float_window(pid);
+    thread::sleep(Duration::from_millis(200));
+    set_primary("notpasted");
+    point_at_session_view(pid);
+    ydotool(&["click", "0xC0"]);
+    wait_for_bytes(&log, "\u{1b}[<0;");
+    middle_click_session_view();
+    wait_for_bytes(&log, "\u{1b}[<1;");
+    ydotool(&["mousemove", "--wheel", "-x", "0", "-y", "3"]);
+    wait_for_bytes(&log, "\u{1b}[<64;");
+    let received = fs::read_to_string(&log).expect("session input");
+    assert!(!received.contains("notpasted"), "the program has the middle button");
+}
+
+#[test]
+fn an_input_method_composes_and_enters_text() {
+    let _accessibility = AccessibilitySession::enable();
+    let home = IsolatedHome::new();
+    let log = home.path().join("session-in");
+    let app = open_raw_session(home, "", &log);
+    let pid = app.child.id();
+    focus_window(pid);
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/next-gui-tests/input_method.py");
+    let mut input_method = Command::new("python3")
+        .arg(script)
+        .args(["COMPOSING", "日本語", "6"])
+        .spawn()
+        .expect("start the input method");
+    wait_for_text(pid, "composing");
+    assert_eq!(
+        fs::read(&log).expect("session input"),
+        b"",
+        "the text is not sent while it is composed"
+    );
+    assert!(input_method.wait().expect("input method").success());
+    wait_for_bytes(&log, "日本語");
+    assert_eq!(fs::read_to_string(&log).expect("session input"), "日本語");
+    let cleared = wait_until(Duration::from_secs(4), || {
+        !visible_text(pid).contains("composing")
+    });
+    assert!(cleared, "the composed text is gone after it was entered");
 }
