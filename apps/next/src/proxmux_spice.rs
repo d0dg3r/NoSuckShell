@@ -1,6 +1,8 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -9,7 +11,7 @@ use crate::proxmux_api::{qemu_spice_capable, request_spiceproxy, InventoryItem};
 use crate::proxmux_store::StoredCluster;
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::OpenOptionsExt;
 
 pub fn spice_offered(item: &InventoryItem) -> bool {
     item.qemu
@@ -52,7 +54,16 @@ pub fn open_spice_console(
         .stderr(Stdio::null())
         .spawn()
     {
-        Ok(_) => Ok(()),
+        Ok(mut child) => {
+            // The file holds the SPICE password, so a viewer that gives up must not leave it behind.
+            thread::spawn(move || {
+                let finished = child.wait().is_ok_and(|status| status.success());
+                if !finished {
+                    let _ = fs::remove_file(&path);
+                }
+            });
+            Ok(())
+        }
         Err(_) => {
             let _ = fs::remove_file(&path);
             Err("The SPICE viewer could not be started.".to_string())
@@ -108,22 +119,26 @@ fn write_connection_file(next_dir: &Path, vmid: u64, payload: &Value) -> Result<
         body.push('\n');
     }
     body.push_str("delete-this-file=1\n");
-    fs::write(&path, body).map_err(|_| "The SPICE connection file could not be written.".to_string())?;
-    #[cfg(unix)]
-    {
-        let mut perms = fs::metadata(&path)
-            .map_err(|_| "The SPICE connection file could not be written.".to_string())?
-            .permissions();
-        perms.set_mode(0o600);
-        fs::set_permissions(&path, perms)
-            .map_err(|_| "The SPICE connection file could not be written.".to_string())?;
+    if write_private_file(&path, &body).is_err() {
+        let _ = fs::remove_file(&path);
+        return Err("The SPICE connection file could not be written.".to_string());
     }
     Ok(path)
 }
 
+// Create the file with its final mode, so the password is never readable by others.
+fn write_private_file(path: &Path, body: &str) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path)?.write_all(body.as_bytes())
+}
+
 fn scalar_text(value: &Value) -> Option<String> {
     match value {
-        Value::String(text) => Some(text.clone()),
+        // A raw line break would end the value, so keep it in the escaped form.
+        Value::String(text) => Some(text.replace('\r', "").replace('\n', "\\n")),
         Value::Number(number) => Some(number.to_string()),
         Value::Bool(flag) => Some(flag.to_string()),
         Value::Null => Some(String::new()),

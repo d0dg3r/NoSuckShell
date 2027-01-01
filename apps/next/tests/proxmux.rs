@@ -1800,7 +1800,7 @@ fn an_unreachable_cluster_is_not_reported_as_a_certificate_change() {
 fn write_viewer_standin(dir: &Path, name: &str, log: &Path, stay: bool) {
     fs::create_dir_all(dir).expect("viewer stand-in directory");
     let path = dir.join(name);
-    let stay_line = if stay { "sleep 30\n" } else { "exit 1\n" };
+    let stay_line = if stay { "exec /usr/bin/sleep 30\n" } else { "exit 1\n" };
     fs::write(
         &path,
         format!(
@@ -2329,3 +2329,32 @@ fn spiceproxy_uses_a_failover_url_when_the_primary_origin_does_not_answer() {
     );
 }
 
+
+#[test]
+fn a_spice_viewer_that_exits_with_an_error_leaves_no_connection_file() {
+    let standin = ClusterStandIn::start();
+    let home = IsolatedHome::new();
+    let home_path = home.path().to_path_buf();
+    let viewer_dir = home.path().join("viewers");
+    let viewer_log = home.path().join("viewer.log");
+    write_viewer_standin(&viewer_dir, "remote-viewer", &viewer_log, false);
+    let app = start_app_with_path(home, viewer_dir.to_str().unwrap());
+    let next_dir = app.home.next_dir();
+    let pid = app.child.id();
+    wait_for_window(pid);
+    raise_window(pid);
+    open_running_qemu_spice(pid, &home_path, &standin);
+    click_text(pid, "spice");
+    let started = wait_until(Duration::from_secs(6), || {
+        fs::read_to_string(&viewer_log)
+            .map(|text| text.contains("name=remote-viewer"))
+            .unwrap_or(false)
+    });
+    assert!(started, "the external viewer starts");
+    let removed = wait_until(Duration::from_secs(4), || spice_files(&next_dir).is_empty());
+    assert!(
+        removed,
+        "a viewer that exits with an error leaves no connection file, files: {:?}",
+        spice_files(&next_dir)
+    );
+}
