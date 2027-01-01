@@ -9,12 +9,18 @@ use freya::terminal::{TerminalBackend, TerminalError, TerminalOutput};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 
 use crate::hosts::{chosen_ssh_directory, platform_ssh_directory};
+use crate::identity::{resolve_session, SessionOverrides};
 
 const CONNECT_TIMEOUT_SECS: u32 = 3;
 
 enum SessionKind {
-    Ssh { alias: String },
-    Local { shell: PathBuf },
+    Ssh {
+        alias: String,
+        overrides: SessionOverrides,
+    },
+    Local {
+        shell: PathBuf,
+    },
 }
 
 pub struct SessionBackend {
@@ -42,10 +48,10 @@ impl Drop for SessionBackend {
 impl TerminalBackend for SessionBackend {
     fn start(&mut self, output: TerminalOutput) -> Result<(), TerminalError> {
         let command = match &self.kind {
-            SessionKind::Ssh { alias } => {
+            SessionKind::Ssh { alias, overrides } => {
                 let ssh = resolve_ssh().map_err(TerminalError::StartError)?;
                 let ssh_dir = chosen_ssh_directory().map_err(TerminalError::StartError)?;
-                ssh_command(&ssh, &ssh_dir, alias)
+                ssh_command(&ssh, &ssh_dir, alias, overrides)
             }
             SessionKind::Local { shell } => local_shell_command(shell),
         };
@@ -122,9 +128,27 @@ impl TerminalBackend for SessionBackend {
 pub fn prepare_session(alias: &str) -> Result<SessionBackend, String> {
     resolve_ssh()?;
     chosen_ssh_directory()?;
+    let overrides = resolve_session(alias)?;
     Ok(SessionBackend {
         kind: SessionKind::Ssh {
             alias: alias.to_string(),
+            overrides,
+        },
+        writer: None,
+        master: None,
+        child: None,
+        transcript: Arc::new(Mutex::new(String::new())),
+    })
+}
+
+/// A session to an address that is not a saved host. No host binding applies.
+pub fn prepare_address_session(address: &str) -> Result<SessionBackend, String> {
+    resolve_ssh()?;
+    chosen_ssh_directory()?;
+    Ok(SessionBackend {
+        kind: SessionKind::Ssh {
+            alias: address.to_string(),
+            overrides: SessionOverrides::default(),
         },
         writer: None,
         master: None,
@@ -268,7 +292,12 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn ssh_command(ssh: &Path, ssh_dir: &Path, alias: &str) -> CommandBuilder {
+fn ssh_command(
+    ssh: &Path,
+    ssh_dir: &Path,
+    alias: &str,
+    overrides: &SessionOverrides,
+) -> CommandBuilder {
     let mut command = CommandBuilder::new(ssh);
     if platform_ssh_directory().as_deref() != Some(ssh_dir) {
         command.arg("-F");
@@ -288,6 +317,29 @@ fn ssh_command(ssh: &Path, ssh_dir: &Path, alias: &str) -> CommandBuilder {
     command.arg(format!("ConnectTimeout={CONNECT_TIMEOUT_SECS}"));
     command.arg("-o");
     command.arg("ConnectionAttempts=1");
+    if let Some(user) = overrides.user.as_deref() {
+        command.arg("-o");
+        command.arg(format!("User={user}"));
+    }
+    if let Some(host_name) = overrides.host_name.as_deref() {
+        command.arg("-o");
+        command.arg(format!("HostName={host_name}"));
+    }
+    if let Some(identity) = overrides.identity_file.as_deref() {
+        command.arg("-i");
+        command.arg(identity);
+        if overrides.identities_only {
+            command.arg("-o");
+            command.arg("IdentitiesOnly=yes");
+        }
+    }
+    if let Some(jump) = overrides.proxy_jump.as_deref() {
+        command.arg("-o");
+        command.arg(format!("ProxyJump={jump}"));
+    } else if let Some(proxy) = overrides.proxy_command.as_deref() {
+        command.arg("-o");
+        command.arg(format!("ProxyCommand={proxy}"));
+    }
     command.arg(alias);
     command.env("TERM", "xterm-256color");
     // Keep password, passphrase, and host-key questions in the session view.

@@ -616,7 +616,7 @@ impl ClusterStandIn {
 
 const STANDIN: &str = r#"
 import base64, hashlib, json, ssl, struct, sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 cert, key, log_path, port_path = sys.argv[1:5]
 
@@ -710,6 +710,7 @@ class Handler(BaseHTTPRequestHandler):
                     "HTTP/1.1 101 Switching Protocols\r\n"
                     "Upgrade: websocket\r\n"
                     "Connection: Upgrade\r\n"
+                    "Sec-WebSocket-Protocol: binary\r\n"
                     "Sec-WebSocket-Accept: " + ws_accept(self.headers.get("Sec-WebSocket-Key", "")) + "\r\n"
                     "\r\n"
                 ).encode()
@@ -726,6 +727,7 @@ class Handler(BaseHTTPRequestHandler):
                 if opcode != 1 and opcode != 2:
                     continue
                 if not authed:
+                    log("CONSOLEAUTH " + data.decode("utf-8", "replace").strip())
                     send_frame(self.connection, 2, b"OK" + banner)
                     authed = True
                     continue
@@ -737,8 +739,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api2/json/cluster/resources"):
             self._send(INVENTORY)
             return
+        if "/qemu/104/status/current" in self.path:
+            self._send({"data": {"status": "running", "qmpstatus": "paused"}})
+            return
+        if "/status/current" in self.path:
+            self._send({"data": {"status": "running", "qmpstatus": "running"}})
+            return
         if "/qemu/101/agent/network-get-interfaces" in self.path:
-            self._send({"data": {"result": [{"name": "eth0", "ip-addresses": [{"ip-address-type": "ipv4", "ip-address": "127.0.0.1"}]}]}})
+            self._send({"data": {"result": [{"name": "lo", "ip-addresses": [{"ip-address-type": "ipv4", "ip-address": "127.0.0.1"}]}, {"name": "eth0", "ip-addresses": [{"ip-address-type": "ipv4", "ip-address": "127.0.0.1"}]}]}})
             return
         if "/qemu/105/agent/network-get-interfaces" in self.path:
             self._send({"data": {"result": [{"name": "eth0", "ip-addresses": [{"ip-address-type": "ipv4", "ip-address": "192.0.2.1"}]}]}})
@@ -748,7 +756,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_error(404)
 
-httpd = HTTPServer(("127.0.0.1", 0), Handler)
+httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(cert, key)
 httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
@@ -816,15 +824,7 @@ fn a_running_qemu_guest_can_be_shut_down() {
     raise_window(pid);
     open_inventory(pid, &home_path, &standin);
     click_text(pid, "webguest");
-    let shown = wait_until(Duration::from_secs(4), || {
-        visible_text(pid).contains("shutdown")
-    });
-    assert!(
-        shown,
-        "a running QEMU guest offers Shutdown, got: {}",
-        visible_text(pid)
-    );
-    click_text(pid, "shutdown");
+    press(pid, "shutdown");
     let posted = wait_until(Duration::from_secs(6), || {
         standin
             .requests()
@@ -930,5 +930,207 @@ fn resetting_a_running_qemu_guest_asks_first() {
         posted,
         "Confirm reset asks the cluster to reset the guest, got: {}",
         standin.requests()
+    );
+}
+
+struct OpenedInventory {
+    standin: ClusterStandIn,
+    app: RunningApp,
+    pid: u32,
+}
+
+fn opened_inventory(home: IsolatedHome, path: Option<&str>) -> OpenedInventory {
+    let standin = ClusterStandIn::start();
+    let home_path = home.path().to_path_buf();
+    let app = start_app_with_path(home, path);
+    let pid = app.child.id();
+    wait_for_window(pid);
+    raise_window(pid);
+    open_inventory(pid, &home_path, &standin);
+    OpenedInventory { standin, app, pid }
+}
+
+fn press(pid: u32, needle: &str) {
+    reveal_text(pid, needle);
+    assert!(
+        visible_text(pid).contains(needle),
+        "{needle} is offered, got: {}",
+        visible_text(pid)
+    );
+    click_text(pid, needle);
+}
+
+fn wait_for_request(standin: &ClusterStandIn, needle: &str) {
+    let seen = wait_until(Duration::from_secs(6), || standin.requests().contains(needle));
+    assert!(seen, "the cluster receives {needle}, got: {}", standin.requests());
+}
+
+fn wait_for_session_text(pid: u32, needle: &str) {
+    let mut text = String::new();
+    let seen = wait_until(Duration::from_secs(10), || {
+        text = session_text(pid);
+        text.contains(needle)
+    });
+    assert!(seen, "the session view shows {needle}, got: {text}");
+}
+
+fn recording_ssh(home: &IsolatedHome) -> (String, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = home.path().join("bin");
+    let log = home.path().join("ssh.log");
+    fs::create_dir_all(&dir).expect("ssh stand-in directory");
+    let ssh = dir.join("ssh");
+    fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nprintf 'REMOTEOPEN\\n'\nexec /usr/bin/sleep 30\n",
+            log.display()
+        ),
+    )
+    .expect("ssh stand-in");
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).expect("ssh stand-in mode");
+    (format!("{}:/usr/bin:/bin", dir.display()), log)
+}
+
+fn ssh_target(log: &Path) -> String {
+    let started = wait_until(Duration::from_secs(8), || log.is_file());
+    assert!(started, "system ssh starts");
+    thread::sleep(Duration::from_millis(150));
+    let line = fs::read_to_string(log).expect("ssh log");
+    line.split_whitespace().last().unwrap_or("").to_string()
+}
+
+#[test]
+fn suspending_asks_first_and_goes_to_disk() {
+    let opened = opened_inventory(IsolatedHome::new(), None);
+    click_text(opened.pid, "webguest");
+    press(opened.pid, "suspendguest");
+    reveal_text(opened.pid, "suspendthisguest");
+    assert!(
+        visible_text(opened.pid).contains("suspendthisguest"),
+        "Suspend guest asks first, got: {}",
+        visible_text(opened.pid)
+    );
+    thread::sleep(Duration::from_millis(400));
+    assert!(
+        !opened.standin.requests().contains("/status/suspend"),
+        "Suspend guest waits for confirmation, got: {}",
+        opened.standin.requests()
+    );
+    press(opened.pid, "confirmsuspend");
+    wait_for_request(&opened.standin, "/nodes/nodeone/qemu/101/status/suspend");
+    wait_for_request(&opened.standin, "todisk=1");
+    assert!(opened.standin.requests().contains("CSRF stand-in-csrf"));
+}
+
+#[test]
+fn pausing_keeps_the_guest_in_memory() {
+    let opened = opened_inventory(IsolatedHome::new(), None);
+    click_text(opened.pid, "webguest");
+    press(opened.pid, "pauseguest");
+    wait_for_request(&opened.standin, "/nodes/nodeone/qemu/101/status/suspend");
+    assert!(
+        !opened.standin.requests().contains("todisk"),
+        "Pause guest does not write the guest to disk, got: {}",
+        opened.standin.requests()
+    );
+}
+
+#[test]
+fn a_paused_guest_can_be_resumed() {
+    let opened = opened_inventory(IsolatedHome::new(), None);
+    click_text(opened.pid, "quietguest");
+    wait_for_request(&opened.standin, "/qemu/104/status/current");
+    press(opened.pid, "resumeguest");
+    wait_for_request(&opened.standin, "/nodes/nodeone/qemu/104/status/resume");
+}
+
+#[test]
+fn an_lxc_guest_offers_its_own_power_actions_and_a_console() {
+    let opened = opened_inventory(IsolatedHome::new(), None);
+    let pid = opened.pid;
+    click_text(pid, "dnsguest");
+    reveal_text(pid, "lxcconsole");
+    let text = visible_text(pid);
+    assert!(
+        text.contains("rebootguest") && !text.contains("resetguest") && !text.contains("pauseguest"),
+        "an LXC guest offers no QEMU power action, got: {text}"
+    );
+    click_text(pid, "lxcconsole");
+    wait_for_session_text(pid, "lxcopen");
+    wait_for_request(&opened.standin, "/nodes/nodeone/lxc/102/termproxy");
+    wait_for_request(&opened.standin, "CONSOLEAUTH root@pam:term-ticket");
+    wait_for_request(&opened.standin, "CONSOLE 1:");
+    focus_window(pid);
+    let typed = Command::new("wtype").args(["-d", "20", "uptime"]).status().expect("type");
+    assert!(typed.success(), "type into the console");
+    wait_for_request(&opened.standin, "CONSOLE 0:1:u");
+}
+
+#[test]
+fn a_node_shell_opens_in_the_session_view() {
+    let opened = opened_inventory(IsolatedHome::new(), None);
+    click_text(opened.pid, "nodeone");
+    press(opened.pid, "nodeshell");
+    wait_for_session_text(opened.pid, "nodeshell");
+    wait_for_request(&opened.standin, "/nodes/nodeone/termproxy");
+    wait_for_request(&opened.standin, "/nodes/nodeone/vncwebsocket");
+}
+
+#[test]
+fn ssh_to_a_node_uses_the_node_name_and_leaves_the_ssh_config_alone() {
+    let home = IsolatedHome::new();
+    let config = home.ssh_dir().join("config");
+    fs::write(&config, "Host harbor\n  HostName 192.0.2.9\n").expect("ssh config");
+    let before = fs::read(&config).expect("ssh config");
+    let (path, log) = recording_ssh(&home);
+    let opened = opened_inventory(home, Some(&path));
+    click_text(opened.pid, "nodeone");
+    press(opened.pid, "sshtonode");
+    assert_eq!(ssh_target(&log), "nodeone");
+    wait_for_session_text(opened.pid, "remoteopen");
+    assert_eq!(fs::read(&config).expect("ssh config"), before);
+}
+
+#[test]
+fn guest_ssh_uses_the_matching_saved_host_and_leaves_the_ssh_config_alone() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("ssh listener");
+    let port = listener.local_addr().expect("ssh port").port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let _ = std::io::Write::write_all(&mut stream, b"SSH-2.0-standin\r\n");
+        }
+    });
+    let home = IsolatedHome::new();
+    let config = home.ssh_dir().join("config");
+    fs::write(
+        &config,
+        format!("Host harbor\n  HostName 127.0.0.1\n  Port {port}\n"),
+    )
+    .expect("ssh config");
+    let before = fs::read(&config).expect("ssh config");
+    let (path, log) = recording_ssh(&home);
+    let opened = opened_inventory(home, Some(&path));
+    click_text(opened.pid, "webguest");
+    wait_for_request(&opened.standin, "/qemu/101/agent/network-get-interfaces");
+    press(opened.pid, "sshtoguest");
+    assert_eq!(ssh_target(&log), "harbor");
+    assert_eq!(fs::read(&config).expect("ssh config"), before);
+    assert!(opened.app.home.path().is_dir());
+}
+
+#[test]
+fn guest_ssh_stays_hidden_without_an_address_or_an_answer() {
+    let opened = opened_inventory(IsolatedHome::new(), None);
+    click_text(opened.pid, "faraway");
+    wait_for_request(&opened.standin, "/qemu/105/agent/network-get-interfaces");
+    // Longer than the SSH probe, so a late answer would be seen.
+    thread::sleep(Duration::from_secs(3));
+    reveal_text(opened.pid, "addfavorite");
+    let text = visible_text(opened.pid);
+    assert!(
+        text.contains("addfavorite") && !text.contains("sshtoguest"),
+        "guest SSH stays hidden when SSH does not answer, got: {text}"
     );
 }

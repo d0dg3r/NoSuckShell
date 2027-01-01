@@ -1,5 +1,6 @@
 mod hetzner;
 mod hosts;
+mod identity;
 mod metadata;
 mod session;
 mod ssh_edit;
@@ -14,22 +15,32 @@ use freya::prelude::*;
 use freya::terminal::{Terminal, TerminalHandle, TerminalId};
 use hetzner::HetznerState;
 use hosts::{load_host_list, HostList, ListedHost};
+use identity::{load_identity_view, IdentityView};
 use metadata::{
     last_use_label, load_metadata, parse_tag_draft, save_metadata, sync_jump_host_tag, HostKeyPolicy,
     HostMetadata, HostMetadataStore,
 };
-use session::{host_key_changed, host_key_question_waiting, prepare_local_session, prepare_session};
+use session::{host_key_changed, host_key_question_waiting, prepare_address_session, prepare_local_session, prepare_session};
 use ssh_edit::HostFields;
 use views::{
     compare_rows, default_all_order, display_user, evaluate_group, host_matches_search, load_views,
     save_views, FilterRule, HostRow, SortRule, ViewProfile,
 };
 
+mod proxmux_actions;
 mod proxmux_api;
+mod proxmux_console;
 mod proxmux_secret;
+mod proxmux_spice;
 mod proxmux_store;
 
-use proxmux_api::{fetch_inventory, guest_power, test_connection, InventoryItem};
+use proxmux_actions::{
+    guest_details, node_ssh_target, offered_power_actions, run_power_action, GuestDetails, PowerAction,
+    SshTarget,
+};
+use proxmux_api::{safe_node_name, fetch_inventory, test_connection, InventoryItem};
+use proxmux_console::ConsoleBackend;
+use proxmux_spice::{guest_is_spice_capable, open_spice_console, remove_leftover_spice_files};
 use proxmux_store::{load as load_proxmux, new_cluster_id, save as save_proxmux, ProxmuxFile, StoredCluster};
 
 
@@ -113,6 +124,19 @@ enum EditorPane {
     Add,
     Edit,
     Raw,
+    Identity,
+    AddUser,
+    AddPathKey,
+    AddEncryptedKey,
+    AddBinding,
+    UnlockKey,
+    EditUser,
+    AddGroup,
+    EditGroup,
+    AddTag,
+    EditTag,
+    EditKey,
+    EditBinding,
 }
 
 #[derive(Clone, Copy)]
@@ -130,6 +154,25 @@ struct EditorState {
     raw: State<String>,
     editing_alias: State<String>,
     show_side_panel: State<bool>,
+    identity: State<IdentityView>,
+    user_name: State<String>,
+    user_username: State<String>,
+    user_host_name: State<String>,
+    user_proxy_jump: State<String>,
+    key_name: State<String>,
+    key_path: State<String>,
+    key_private: State<String>,
+    key_public: State<String>,
+    key_passphrase: State<String>,
+    binding_alias: State<String>,
+    binding_user: State<String>,
+    binding_key: State<String>,
+    binding_jump: State<String>,
+    binding_command: State<String>,
+    unlock_key_name: State<String>,
+    editing_id: State<String>,
+    group_name: State<String>,
+    tag_name: State<String>,
 }
 
 #[derive(Clone)]
@@ -166,7 +209,16 @@ struct ProxmuxUi {
     selected_inventory: State<Option<String>>,
     favorites_only: State<bool>,
     http_proxy: State<String>,
-    pending_guest_power: State<Option<(String, String, u64, String)>>,
+    spice_ready: State<Option<String>>,
+    guest_details: State<Option<GuestDetails>>,
+    pending_guest_power: State<Option<PendingGuestPower>>,
+}
+
+#[derive(Clone, PartialEq)]
+struct PendingGuestPower {
+    cluster_id: String,
+    item: InventoryItem,
+    action: PowerAction,
 }
 
 fn main() {
@@ -181,7 +233,12 @@ fn main() {
         Ok(()) => None,
         Err(_) => Some("The NoSuckShell Next data directory could not be created.".to_string()),
     };
+    if error.is_none() {
+        remove_leftover_spice_files(&dir);
+    }
+    identity::clear_runtime_keys();
     let host_list = load_host_list();
+    let identity_view = load_identity_view();
     let (metadata, metadata_error, metadata_writable) = if error.is_some() {
         (HostMetadataStore::default(), None, false)
     } else {
@@ -208,6 +265,7 @@ fn main() {
                     .or(views_error),
             ))
             .with_global_context(host_list)
+            .with_global_context(identity_view)
             .with_global_context(StartupData {
                 data_dir: dir,
                 metadata,
@@ -224,6 +282,7 @@ fn main() {
                     .with_background(GROUND),
             ),
     );
+    identity::clear_runtime_keys();
 }
 
 fn app() -> impl IntoElement {
@@ -234,6 +293,7 @@ fn app() -> impl IntoElement {
     let narrow = root_size.width < NARROW_BREAKPOINT;
     let startup_data = GlobalContexts::get().get_context::<StartupData>();
     let initial_hosts = GlobalContexts::get().get_context::<HostList>();
+    let initial_identity = GlobalContexts::get().get_context::<IdentityView>();
     let editor = EditorState {
         pane: use_state(|| EditorPane::Workspace),
         hosts: use_state(|| initial_hosts),
@@ -248,6 +308,25 @@ fn app() -> impl IntoElement {
         raw: use_state(String::new),
         editing_alias: use_state(String::new),
         show_side_panel: use_state(|| false),
+        identity: use_state(|| initial_identity),
+        user_name: use_state(String::new),
+        user_username: use_state(String::new),
+        user_host_name: use_state(String::new),
+        user_proxy_jump: use_state(String::new),
+        key_name: use_state(String::new),
+        key_path: use_state(String::new),
+        key_private: use_state(String::new),
+        key_public: use_state(String::new),
+        key_passphrase: use_state(String::new),
+        binding_alias: use_state(String::new),
+        binding_user: use_state(String::new),
+        binding_key: use_state(String::new),
+        binding_jump: use_state(String::new),
+        binding_command: use_state(String::new),
+        unlock_key_name: use_state(String::new),
+        editing_id: use_state(String::new),
+        group_name: use_state(String::new),
+        tag_name: use_state(String::new),
     };
     let side_view = use_state(|| SideView::Hosts);
     let hetzner_state = use_state(|| hetzner::load_state(&next_data_dir()));
@@ -279,7 +358,9 @@ fn app() -> impl IntoElement {
         selected_inventory: use_state(|| None::<String>),
         favorites_only: use_state(|| false),
         http_proxy: use_state(|| load_proxmux(&next_data_dir()).http_proxy_url),
-        pending_guest_power: use_state(|| None::<(String, String, u64, String)>),
+        spice_ready: use_state(|| None::<String>),
+        guest_details: use_state(|| None::<GuestDetails>),
+        pending_guest_power: use_state(|| None::<PendingGuestPower>),
     };
     let pending_power = use_state(|| None::<(String, String)>);
     let state = WindowState {
@@ -380,6 +461,7 @@ fn app() -> impl IntoElement {
         .0
         .or(state.save_error.read().clone())
         .or(editor.action_error.read().clone())
+        .or(editor.identity.read().error.clone())
         .or(hosts.error.clone())
         .or(session_message)
         .or(changed);
@@ -619,6 +701,17 @@ fn side_panel(
                                                 .color(ACCENT)
                                                 .font_size(12.),
                                         ),
+                                )
+                                .child(
+                                    Button::new()
+                                        .flat()
+                                        .on_press(move |_| open_identity(state.editor))
+                                        .child(
+                                            label()
+                                                .text("Identity Store")
+                                                .color(ACCENT)
+                                                .font_size(12.),
+                                        ),
                                 ),
                         )
                         .child(view_row)
@@ -631,27 +724,34 @@ fn side_panel(
             SideView::Proxmux => ScrollView::new()
                 .height(Size::flex(1.))
                 .child(proxmux_panel(
-                    proxmux_ui.proxmux,
-                    proxmux_ui.adding_cluster,
-                    proxmux_ui.editing_cluster_id,
-                    proxmux_ui.confirming_remove,
-                    proxmux_ui.cluster_name,
-                    proxmux_ui.cluster_url,
-                    proxmux_ui.cluster_user,
-                    proxmux_ui.cluster_password,
-                    proxmux_ui.cluster_cert_file,
-                    proxmux_ui.cluster_totp,
-                    proxmux_ui.cluster_failover,
-                    proxmux_ui.cluster_insecure,
-                    proxmux_ui.proxmux_status,
-                    proxmux_ui.inventory,
-                    proxmux_ui.inventory_search,
-                    proxmux_ui.selected_inventory,
-                    proxmux_ui.favorites_only,
-                    proxmux_ui.http_proxy,
-                    proxmux_ui.pending_guest_power,
-                ))
-                .into_element(),
+                proxmux_ui.proxmux,
+                proxmux_ui.adding_cluster,
+                proxmux_ui.editing_cluster_id,
+                proxmux_ui.confirming_remove,
+                proxmux_ui.cluster_name,
+                proxmux_ui.cluster_url,
+                proxmux_ui.cluster_user,
+                proxmux_ui.cluster_password,
+                proxmux_ui.cluster_cert_file,
+                proxmux_ui.cluster_totp,
+                proxmux_ui.cluster_failover,
+                proxmux_ui.cluster_insecure,
+                proxmux_ui.proxmux_status,
+                proxmux_ui.inventory,
+                proxmux_ui.inventory_search,
+                proxmux_ui.selected_inventory,
+                proxmux_ui.favorites_only,
+                proxmux_ui.http_proxy,
+                proxmux_ui.spice_ready,
+                proxmux_ui,
+                SessionStart {
+                    state,
+                    open_session,
+                    session_error,
+                    terminal_id,
+                },
+            ))
+            .into_element(),
             SideView::HetznerCloud => hetzner_panel(
                 hetzner_state,
                 adding_project,
@@ -842,7 +942,9 @@ fn proxmux_panel(
     mut selected_inventory: State<Option<String>>,
     mut favorites_only: State<bool>,
     http_proxy: State<String>,
-    mut pending_guest_power: State<Option<(String, String, u64, String)>>,
+    mut spice_ready: State<Option<String>>,
+    ui: ProxmuxUi,
+    start: SessionStart,
 ) -> impl IntoElement {
     let state = proxmux.read().clone();
     let adding = *adding_cluster.read();
@@ -854,6 +956,7 @@ fn proxmux_panel(
     let search = inventory_search.read().clone();
     let selected = selected_inventory.read().clone();
     let only_favorites = *favorites_only.read();
+    let spice_guest = spice_ready.read().clone();
     let mut panel = rect()
         .width(Size::fill())
         .padding(Gaps::new_all(10.))
@@ -1128,6 +1231,7 @@ fn proxmux_panel(
                 continue;
             }
             let item_key = item.key.clone();
+            let probe_item = item.clone();
             let chosen = selected.as_deref() == Some(item.key.as_str());
             let guest = !item.template && (item.kind == "VM" || item.kind == "LXC");
             let metrics = if guest {
@@ -1143,7 +1247,25 @@ fn proxmux_panel(
             panel = panel.child(
                 Button::new()
                     .flat()
-                    .on_press(move |_| selected_inventory.set(Some(item_key.clone())))
+                    .on_press(move |_| {
+                        selected_inventory.set(Some(item_key.clone()));
+                        load_guest_details(ui, probe_item.clone());
+                        let current = proxmux.read().clone();
+                        let Some(id) = current.active_cluster_id.clone() else {
+                            spice_ready.set(None);
+                            return;
+                        };
+                        let Some(cluster) = current.clusters.iter().find(|cluster| cluster.id == id)
+                        else {
+                            spice_ready.set(None);
+                            return;
+                        };
+                        if guest_is_spice_capable(cluster, &current.http_proxy_url, &probe_item) {
+                            spice_ready.set(Some(item_key.clone()));
+                        } else {
+                            spice_ready.set(None);
+                        }
+                    })
                     .child(
                         rect()
                             .child(
@@ -1165,100 +1287,37 @@ fn proxmux_panel(
             );
         }
         if let Some(key) = selected.clone() {
-            if let Some(item) = items.iter().find(|item| item.key == key) {
-                if !item.template && item.guest_type == "qemu" && item.status == "running" {
-                    let node = item.node.clone();
-                    let vmid = item.vmid;
-                    panel = panel.child(
-                        Button::new()
-                            .flat()
-                            .on_press(move |_| {
-                                let current = proxmux.read().clone();
-                                let Some(id) = current.active_cluster_id.clone() else {
-                                    return;
-                                };
-                                let Some(cluster) =
-                                    current.clusters.iter().find(|cluster| cluster.id == id)
-                                else {
-                                    return;
-                                };
-                                match guest_power(
-                                    cluster,
-                                    &current.http_proxy_url,
-                                    &node,
-                                    "qemu",
-                                    vmid,
-                                    "shutdown",
-                                ) {
-                                    Ok(()) => proxmux_status
-                                        .set("The guest is shutting down.".to_string()),
-                                    Err(err) => proxmux_status.set(err.message),
-                                }
-                            })
-                            .child(label().text("Shutdown").color(TEXT).font_size(13.)),
-                    );
-                    let stop_node = item.node.clone();
-                    panel = panel.child(
-                        Button::new()
-                            .flat()
-                            .on_press(move |_| {
-                                pending_guest_power.set(Some((
-                                    stop_node.clone(),
-                                    "qemu".to_string(),
-                                    vmid,
-                                    "stop".to_string(),
-                                )));
-                            })
-                            .child(label().text("Stop guest").color(TEXT).font_size(13.)),
-                    );
-                }
-            }
-            if let Some((node, guest_type, vmid, action)) = pending_guest_power.read().clone() {
-                if action == "stop" {
-                    panel = panel
-                        .child(label().text("Stop this guest?").color(TEXT).font_size(14.))
-                        .child(
-                            Button::new()
-                                .flat()
-                                .on_press(move |_| pending_guest_power.set(None))
-                                .child(
-                                    label()
-                                        .text("Keep guest running")
-                                        .color(TEXT)
-                                        .font_size(13.),
-                                ),
-                        )
-                        .child(
-                            Button::new()
-                                .flat()
-                                .on_press(move |_| {
-                                    let current = proxmux.read().clone();
-                                    let Some(id) = current.active_cluster_id.clone() else {
-                                        return;
-                                    };
-                                    let Some(cluster) =
-                                        current.clusters.iter().find(|cluster| cluster.id == id)
-                                    else {
-                                        return;
-                                    };
-                                    match guest_power(
-                                        cluster,
-                                        &current.http_proxy_url,
-                                        &node,
-                                        &guest_type,
-                                        vmid,
-                                        "stop",
-                                    ) {
-                                        Ok(()) => {
-                                            proxmux_status.set("The guest is stopping.".to_string())
-                                        }
-                                        Err(err) => proxmux_status.set(err.message),
-                                    }
-                                    pending_guest_power.set(None);
-                                })
-                                .child(label().text("Confirm stop").color(TEXT).font_size(13.)),
-                        );
-                }
+            let chosen_item = items.iter().find(|item| item.key == key).cloned();
+            if spice_guest.as_deref() == Some(key.as_str()) {
+                let spice_item = items.iter().find(|item| item.key == key).cloned();
+                panel = panel.child(
+                    Button::new()
+                        .flat()
+                        .on_press(move |_| {
+                            let Some(item) = spice_item.clone() else {
+                                return;
+                            };
+                            let current = proxmux.read().clone();
+                            let Some(id) = current.active_cluster_id.clone() else {
+                                return;
+                            };
+                            let Some(cluster) =
+                                current.clusters.iter().find(|cluster| cluster.id == id)
+                            else {
+                                return;
+                            };
+                            match open_spice_console(
+                                &next_data_dir(),
+                                cluster,
+                                &current.http_proxy_url,
+                                &item,
+                            ) {
+                                Ok(()) => proxmux_status.set(String::new()),
+                                Err(message) => proxmux_status.set(message),
+                            }
+                        })
+                        .child(label().text("SPICE").color(TEXT).font_size(13.)),
+                );
             }
             let already = active_favorites.iter().any(|favorite| favorite == &key);
             panel = panel.child(
@@ -1294,6 +1353,9 @@ fn proxmux_panel(
                             .font_size(13.),
                     ),
             );
+            if let Some(item) = chosen_item {
+                panel = panel.child(inventory_actions(ui, start, &item));
+            }
         }
     }
 
@@ -1465,6 +1527,214 @@ fn proxmux_panel(
     }
 
     panel
+}
+
+#[derive(Clone, Copy)]
+struct SessionStart {
+    state: WindowState,
+    open_session: State<Option<OpenSession>>,
+    session_error: State<Option<String>>,
+    terminal_id: TerminalId,
+}
+
+fn active_cluster(ui: ProxmuxUi) -> Option<(StoredCluster, String)> {
+    let stored = ui.proxmux.read().clone();
+    let id = stored.active_cluster_id.clone()?;
+    let cluster = stored.clusters.iter().find(|cluster| cluster.id == id)?;
+    Some((cluster.clone(), stored.http_proxy_url.clone()))
+}
+
+fn load_guest_details(ui: ProxmuxUi, item: InventoryItem) {
+    let mut details = ui.guest_details;
+    let mut pending = ui.pending_guest_power;
+    details.set(None);
+    pending.set(None);
+    let Some((cluster, proxy)) = active_cluster(ui) else {
+        return;
+    };
+    let key = item.key.clone();
+    spawn_in_window(async move {
+        let asked = cluster.id.clone();
+        let found =
+            tokio::task::spawn_blocking(move || guest_details(&cluster, &proxy, &item)).await;
+        // Another guest or cluster may have been chosen while this one was asked.
+        let current = ui.selected_inventory.read().as_deref() == Some(key.as_str())
+            && ui.proxmux.read().active_cluster_id.as_deref() == Some(asked.as_str());
+        if let (Ok(found), true) = (found, current) {
+            details.set(Some(found));
+        }
+    });
+}
+
+fn request_guest_power(ui: ProxmuxUi, request: PendingGuestPower) {
+    let mut status = ui.proxmux_status;
+    let mut inventory = ui.inventory;
+    let stored = ui.proxmux.read().clone();
+    let proxy = stored.http_proxy_url.clone();
+    let Some(cluster) = stored
+        .clusters
+        .into_iter()
+        .find(|cluster| cluster.id == request.cluster_id)
+    else {
+        return;
+    };
+    spawn_in_window(async move {
+        let action = request.action;
+        let (asked, asked_proxy, item) = (cluster.clone(), proxy.clone(), request.item.clone());
+        let result = tokio::task::spawn_blocking(move || {
+            run_power_action(&asked, &asked_proxy, &item, action)
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => status.set(action.requested().to_string()),
+            Ok(Err(err)) => return status.set(err.message),
+            Err(_) => return status.set("The guest power action failed.".to_string()),
+        }
+        // The cluster works on the request for a moment before the inventory shows it.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let asked = cluster.id.clone();
+        let rows = tokio::task::spawn_blocking(move || fetch_inventory(&cluster, &proxy)).await;
+        if ui.proxmux.read().active_cluster_id.as_deref() != Some(asked.as_str()) {
+            return;
+        }
+        if let Ok(Ok(rows)) = rows {
+            let changed = rows.iter().find(|row| row.key == request.item.key).cloned();
+            inventory.set(rows);
+            let selected = ui.selected_inventory.read().as_deref() == Some(request.item.key.as_str());
+            if let (Some(item), true) = (changed, selected) {
+                load_guest_details(ui, item);
+            }
+        }
+    });
+}
+
+fn panel_button(title: &'static str, mut press: impl FnMut() + 'static) -> impl IntoElement {
+    Button::new()
+        .flat()
+        .on_press(move |_| press())
+        .child(label().text(title).color(TEXT).font_size(14.))
+}
+
+fn inventory_actions(ui: ProxmuxUi, start: SessionStart, item: &InventoryItem) -> impl IntoElement {
+    let mut pending = ui.pending_guest_power;
+    let details = ui
+        .guest_details
+        .read()
+        .clone()
+        .filter(|details| details.key == item.key)
+        .unwrap_or_default();
+    let mut actions = rect().width(Size::fill());
+
+    for action in offered_power_actions(item, details.paused) {
+        let item = item.clone();
+        actions = actions.child(panel_button(action.label(), move || {
+            let Some((cluster, _)) = active_cluster(ui) else {
+                return;
+            };
+            let request = PendingGuestPower {
+                cluster_id: cluster.id,
+                item: item.clone(),
+                action,
+            };
+            if action.question().is_some() {
+                pending.set(Some(request));
+            } else {
+                pending.set(None);
+                request_guest_power(ui, request);
+            }
+        }));
+    }
+    let asked = pending.read().clone().filter(|request| request.item.key == item.key);
+    if let Some(request) = asked
+        && let Some((question, confirm)) = request.action.question()
+    {
+        actions = actions
+            .child(label().text(question).color(TEXT).font_size(14.))
+            .child(panel_button("Keep guest running", move || pending.set(None)))
+            .child(panel_button(confirm, move || {
+                pending.set(None);
+                request_guest_power(ui, request.clone());
+            }));
+    }
+
+    let node = item.kind == "Node";
+    if node || (item.kind == "LXC" && item.status == "running") {
+        let item = item.clone();
+        let title = if node { "Node shell" } else { "LXC console" };
+        actions = actions.child(panel_button(title, move || {
+            if let Some((cluster, proxy)) = active_cluster(ui) {
+                open_text_console(start, cluster, proxy, item.clone());
+            }
+        }));
+    }
+    if node && safe_node_name(&item.node) {
+        let node = item.node.clone();
+        actions = actions.child(panel_button("SSH to node", move || {
+            open_ssh_target(start, &node_ssh_target(&node));
+        }));
+    }
+    if let Some(target) = details.ssh {
+        actions = actions.child(panel_button("SSH to guest", move || {
+            open_ssh_target(start, &target);
+        }));
+    }
+    actions
+}
+
+fn open_ssh_target(start: SessionStart, target: &SshTarget) {
+    match target {
+        SshTarget::Saved(alias) => connect_saved_host(
+            start.state,
+            start.open_session,
+            start.session_error,
+            start.terminal_id,
+            alias,
+        ),
+        SshTarget::Address(address) => {
+            show_session(start, open_address(address, start.terminal_id));
+        }
+    }
+}
+
+fn show_session(mut start: SessionStart, session: Result<OpenSession, String>) {
+    let mut editor = start.state.editor;
+    editor.pane.set(EditorPane::Workspace);
+    editor.show_side_panel.set(false);
+    match session {
+        Ok(session) => {
+            start.session_error.set(None);
+            start.open_session.set(Some(session));
+        }
+        Err(message) => {
+            start.open_session.set(None);
+            start.session_error.set(Some(message));
+        }
+    }
+}
+
+fn open_text_console(start: SessionStart, cluster: StoredCluster, proxy: String, item: InventoryItem) {
+    let kind = if item.kind == "Node" { "shell" } else { "console" };
+    let alias = format!("{} {kind}", item.name);
+    let session = TerminalHandle::new(start.terminal_id, ConsoleBackend::new(cluster, proxy, item), None)
+        .map(|handle| OpenSession {
+            alias,
+            handle,
+            transcript: Default::default(),
+        })
+        .map_err(|_| "The console could not be opened.".to_string());
+    show_session(start, session);
+}
+
+fn open_address(address: &str, terminal_id: TerminalId) -> Result<OpenSession, String> {
+    let backend = prepare_address_session(address)?;
+    let transcript = backend.transcript();
+    let handle = TerminalHandle::new(terminal_id, backend, None)
+        .map_err(|_| "The SSH session could not be started.".to_string())?;
+    Ok(OpenSession {
+        alias: address.to_string(),
+        handle,
+        transcript,
+    })
 }
 
 fn hetzner_panel(
@@ -2579,7 +2849,11 @@ fn connect_saved_host(
     editor.show_side_panel.set(false);
     match open_saved_host(alias, terminal_id) {
         Ok(session) => {
-            session_error.set(None);
+            session_error.set(
+                identity::resolve_session(alias)
+                    .ok()
+                    .and_then(|overrides| overrides.missing_link),
+            );
             open_session.set(Some(session));
             let alias = alias.to_string();
             persist_metadata(state, |store| {
@@ -2651,6 +2925,14 @@ fn workspace_pane(
         EditorPane::Workspace => split_workspace(open_session).into_element(),
         EditorPane::Add | EditorPane::Edit => host_form(editor).into_element(),
         EditorPane::Raw => raw_editor(editor).into_element(),
+        EditorPane::Identity => identity_pane(editor).into_element(),
+        EditorPane::AddUser | EditorPane::EditUser => user_form(editor).into_element(),
+        EditorPane::AddPathKey | EditorPane::EditKey => path_key_form(editor).into_element(),
+        EditorPane::AddEncryptedKey => encrypted_key_form(editor).into_element(),
+        EditorPane::AddBinding | EditorPane::EditBinding => binding_form(editor).into_element(),
+        EditorPane::UnlockKey => unlock_key_form(editor).into_element(),
+        EditorPane::AddGroup | EditorPane::EditGroup => group_form(editor).into_element(),
+        EditorPane::AddTag | EditorPane::EditTag => tag_form(editor).into_element(),
     }
 }
 
@@ -2739,6 +3021,823 @@ fn split_workspace(open_session: State<Option<OpenSession>>) -> impl IntoElement
                 ),
         )
         .child(pane)
+}
+
+fn identity_pane(editor: EditorState) -> impl IntoElement {
+    let view = editor.identity.read().clone();
+    let mut pane = rect()
+        .width(Size::flex(1.))
+        .height(Size::fill())
+        .background(GROUND)
+        .padding(Gaps::new_all(16.))
+        .child(
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .main_align(Alignment::SpaceBetween)
+                .cross_align(Alignment::Center)
+                .child(label().text("Identity Store").color(TEXT).font_size(18.))
+                .child(
+                    Button::new()
+                        .flat()
+                        .on_press(move |_| close_editor(editor))
+                        .child(label().text("Close").color(MUTED).font_size(14.)),
+                ),
+        )
+        .child(
+            rect().padding(Gaps::new(12., 0., 8., 0.)).child(
+                Button::new()
+                    .on_press(move |_| open_add_user(editor))
+                    .child(label().text("Add user").color(TEXT).font_size(14.)),
+            ),
+        )
+        .child(
+            rect().padding(Gaps::new(0., 0., 8., 0.)).child(
+                Button::new()
+                    .on_press(move |_| open_add_path_key(editor))
+                    .child(label().text("Add path key").color(TEXT).font_size(14.)),
+            ),
+        )
+        .child(
+            rect().padding(Gaps::new(0., 0., 8., 0.)).child(
+                Button::new()
+                    .on_press(move |_| open_add_encrypted_key(editor))
+                    .child(label().text("Add encrypted key").color(TEXT).font_size(14.)),
+            ),
+        )
+        .child(
+            rect().padding(Gaps::new(0., 0., 8., 0.)).child(
+                Button::new()
+                    .on_press(move |_| open_add_binding(editor))
+                    .child(label().text("Add host binding").color(TEXT).font_size(14.)),
+            ),
+        )
+        .child(
+            rect().padding(Gaps::new(0., 0., 8., 0.)).child(
+                Button::new()
+                    .on_press(move |_| open_add_group(editor))
+                    .child(label().text("Add group").color(TEXT).font_size(14.)),
+            ),
+        )
+        .child(
+            rect().padding(Gaps::new(0., 0., 8., 0.)).child(
+                Button::new()
+                    .on_press(move |_| open_add_tag(editor))
+                    .child(label().text("Add tag").color(TEXT).font_size(14.)),
+            ),
+        )
+        .child(label().text("Users").color(MUTED).font_size(12.));
+    let mut users: Vec<_> = view.store.users.values().cloned().collect();
+    users.sort_by(|left, right| left.name.cmp(&right.name));
+    for user in users {
+        let edit_id = user.id.clone();
+        let delete_id = user.id.clone();
+        let edit_label = format!("Edit {}", user.name);
+        let delete_label = format!("Delete {}", user.name);
+        pane = pane.child(
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .padding(Gaps::new(6., 0., 0., 0.))
+                .a11y_role(AccessibilityRole::ListItem)
+                .a11y_alt(user.name.clone())
+                .child(label().text(user.name.clone()).color(TEXT).font_size(14.))
+                .child(label().text(user.username).color(MUTED).font_size(12.))
+                .child(
+                    Button::new()
+                        .flat()
+                        .on_press(move |_| open_edit_user(editor, edit_id.clone()))
+                        .child(label().text(edit_label).color(ACCENT).font_size(12.)),
+                )
+                .child(
+                    Button::new()
+                        .flat()
+                        .on_press(move |_| delete_named_user(editor, delete_id.clone()))
+                        .child(label().text(delete_label).color(ACCENT).font_size(12.)),
+                ),
+        );
+    }
+    pane = pane.child(label().text("Keys").color(MUTED).font_size(12.));
+    let mut keys: Vec<_> = view.store.keys.values().cloned().collect();
+    keys.sort_by(|left, right| left.name().cmp(right.name()));
+    for key in keys {
+        let name = key.name().to_string();
+        let key_id = key.id().to_string();
+        let encrypted = matches!(key, identity::SshKeyObject::Encrypted { .. });
+        let unlocked = identity::key_is_unlocked(&key_id);
+        let detail = match &key {
+            identity::SshKeyObject::Path {
+                identity_file_path, ..
+            } => identity_file_path.clone(),
+            identity::SshKeyObject::Encrypted { .. } if unlocked => "Unlocked".to_string(),
+            identity::SshKeyObject::Encrypted { .. } => "Encrypted key".to_string(),
+        };
+        let mut row = rect()
+            .width(Size::fill())
+            .padding(Gaps::new(6., 0., 0., 0.))
+            .a11y_role(AccessibilityRole::ListItem)
+            .a11y_alt(name.clone())
+            .child(label().text(name.clone()).color(TEXT).font_size(14.))
+            .child(label().text(detail).color(MUTED).font_size(12.));
+        if encrypted && unlocked {
+            let lock_name = name.clone();
+            row = row.child(
+                Button::new()
+                    .flat()
+                    .on_press(move |_| lock_named_key(editor, lock_name.clone()))
+                    .child(label().text("Lock").color(ACCENT).font_size(12.)),
+            );
+        } else if encrypted {
+            let unlock_name = name.clone();
+            row = row.child(
+                Button::new()
+                    .flat()
+                    .on_press(move |_| open_unlock_key(editor, unlock_name.clone()))
+                    .child(label().text("Unlock").color(ACCENT).font_size(12.)),
+            );
+        }
+        let edit_id = key_id.clone();
+        let delete_id = key_id.clone();
+        let edit_label = format!("Edit {name}");
+        let delete_label = format!("Delete {name}");
+        row = row.child(
+            Button::new()
+                .flat()
+                .on_press(move |_| open_edit_key(editor, edit_id.clone()))
+                .child(label().text(edit_label).color(ACCENT).font_size(12.)),
+        );
+        row = row.child(
+            Button::new()
+                .flat()
+                .on_press(move |_| delete_named_key(editor, delete_id.clone()))
+                .child(label().text(delete_label).color(ACCENT).font_size(12.)),
+        );
+        pane = pane.child(row);
+    }
+    pane = pane.child(label().text("Groups").color(MUTED).font_size(12.));
+    let mut groups: Vec<_> = view.store.groups.values().cloned().collect();
+    groups.sort_by(|left, right| left.name.cmp(&right.name));
+    for group in groups {
+        let edit_id = group.id.clone();
+        let delete_id = group.id.clone();
+        let edit_label = format!("Edit {}", group.name);
+        let delete_label = format!("Delete {}", group.name);
+        pane = pane.child(
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .padding(Gaps::new(6., 0., 0., 0.))
+                .a11y_role(AccessibilityRole::ListItem)
+                .a11y_alt(group.name.clone())
+                .child(label().text(group.name).color(TEXT).font_size(14.))
+                .child(
+                    Button::new()
+                        .flat()
+                        .on_press(move |_| open_edit_group(editor, edit_id.clone()))
+                        .child(label().text(edit_label).color(ACCENT).font_size(12.)),
+                )
+                .child(
+                    Button::new()
+                        .flat()
+                        .on_press(move |_| delete_named_group(editor, delete_id.clone()))
+                        .child(label().text(delete_label).color(ACCENT).font_size(12.)),
+                ),
+        );
+    }
+    pane = pane.child(label().text("Tags").color(MUTED).font_size(12.));
+    let mut tags: Vec<_> = view.store.tags.values().cloned().collect();
+    tags.sort_by(|left, right| left.name.cmp(&right.name));
+    for tag in tags {
+        let edit_id = tag.id.clone();
+        let delete_id = tag.id.clone();
+        let edit_label = format!("Edit {}", tag.name);
+        let delete_label = format!("Delete {}", tag.name);
+        pane = pane.child(
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .padding(Gaps::new(6., 0., 0., 0.))
+                .a11y_role(AccessibilityRole::ListItem)
+                .a11y_alt(tag.name.clone())
+                .child(label().text(tag.name).color(TEXT).font_size(14.))
+                .child(
+                    Button::new()
+                        .flat()
+                        .on_press(move |_| open_edit_tag(editor, edit_id.clone()))
+                        .child(label().text(edit_label).color(ACCENT).font_size(12.)),
+                )
+                .child(
+                    Button::new()
+                        .flat()
+                        .on_press(move |_| delete_named_tag(editor, delete_id.clone()))
+                        .child(label().text(delete_label).color(ACCENT).font_size(12.)),
+                ),
+        );
+    }
+    pane = pane.child(label().text("Host bindings").color(MUTED).font_size(12.));
+    let mut bindings: Vec<_> = view.store.host_bindings.keys().cloned().collect();
+    bindings.sort();
+    for alias in bindings {
+        let alias_for_edit = alias.clone();
+        let alias_for_delete = alias.clone();
+        let edit_label = format!("Edit {alias}");
+        pane = pane.child(
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .padding(Gaps::new(6., 0., 0., 0.))
+                .a11y_role(AccessibilityRole::ListItem)
+                .a11y_alt(alias.clone())
+                .child(label().text(alias).color(TEXT).font_size(14.))
+                .child(
+                    Button::new()
+                        .flat()
+                        .on_press(move |_| open_edit_binding(editor, alias_for_edit.clone()))
+                        .child(label().text(edit_label).color(ACCENT).font_size(12.)),
+                )
+                .child(
+                    Button::new()
+                        .flat()
+                        .on_press(move |_| delete_named_binding(editor, alias_for_delete.clone()))
+                        .child(label().text("Delete binding").color(ACCENT).font_size(12.)),
+                ),
+        );
+    }
+    pane
+}
+
+fn binding_form(editor: EditorState) -> impl IntoElement {
+    let editing = *editor.pane.read() == EditorPane::EditBinding;
+    let title = if editing {
+        "Edit host binding"
+    } else {
+        "Add host binding"
+    };
+    rect()
+        .width(Size::flex(1.))
+        .height(Size::fill())
+        .background(GROUND)
+        .padding(Gaps::new_all(16.))
+        .child(label().text(title).color(TEXT).font_size(18.))
+        .child(form_field("Host alias", editor.binding_alias, !editing))
+        .child(form_field("User", editor.binding_user, true))
+        .child(form_field("Primary key", editor.binding_key, true))
+        .child(form_field("ProxyJump", editor.binding_jump, true))
+        .child(form_field("ProxyCommand", editor.binding_command, true))
+        .child(
+            rect()
+                .horizontal()
+                .padding(Gaps::new(12., 0., 0., 0.))
+                .child(
+                    Button::new()
+                        .on_press(move |_| save_binding_form(editor))
+                        .child(label().text("Save host binding").color(TEXT).font_size(14.)),
+                )
+                .child(
+                    Button::new()
+                        .flat()
+                        .on_press(move |_| open_identity(editor))
+                        .child(label().text("Cancel").color(MUTED).font_size(14.)),
+                ),
+        )
+}
+
+fn path_key_form(editor: EditorState) -> impl IntoElement {
+    let editing = *editor.pane.read() == EditorPane::EditKey;
+    let title = if editing { "Edit key" } else { "Add path key" };
+    let save = if editing { "Save key" } else { "Save path key" };
+    rect()
+        .width(Size::flex(1.))
+        .height(Size::fill())
+        .background(GROUND)
+        .padding(Gaps::new_all(16.))
+        .child(label().text(title).color(TEXT).font_size(18.))
+        .child(form_field("Key name", editor.key_name, true))
+        .child(form_field("Identity file path", editor.key_path, true))
+        .child(
+            rect()
+                .horizontal()
+                .padding(Gaps::new(12., 0., 0., 0.))
+                .child(
+                    Button::new()
+                        .on_press(move |_| save_path_key_form(editor))
+                        .child(label().text(save).color(TEXT).font_size(14.)),
+                )
+                .child(
+                    Button::new()
+                        .flat()
+                        .on_press(move |_| open_identity(editor))
+                        .child(label().text("Cancel").color(MUTED).font_size(14.)),
+                ),
+        )
+}
+
+fn user_form(editor: EditorState) -> impl IntoElement {
+    let title = if *editor.pane.read() == EditorPane::EditUser {
+        "Edit user"
+    } else {
+        "Add user"
+    };
+    rect()
+        .width(Size::flex(1.))
+        .height(Size::fill())
+        .background(GROUND)
+        .padding(Gaps::new_all(16.))
+        .child(label().text(title).color(TEXT).font_size(18.))
+        .child(form_field("Display name", editor.user_name, true))
+        .child(form_field("SSH user", editor.user_username, true))
+        .child(form_field("HostName", editor.user_host_name, true))
+        .child(form_field("ProxyJump", editor.user_proxy_jump, true))
+        .child(
+            rect()
+                .horizontal()
+                .padding(Gaps::new(12., 0., 0., 0.))
+                .child(
+                    Button::new()
+                        .on_press(move |_| save_user_form(editor))
+                        .child(label().text("Save user").color(TEXT).font_size(14.)),
+                )
+                .child(
+                    Button::new()
+                        .flat()
+                        .on_press(move |_| open_identity(editor))
+                        .child(label().text("Cancel").color(MUTED).font_size(14.)),
+                ),
+        )
+}
+
+fn open_identity(mut editor: EditorState) {
+    let view = load_identity_view();
+    editor.action_error.set(view.error.clone());
+    editor.identity.set(view);
+    editor.pane.set(EditorPane::Identity);
+    editor.show_side_panel.set(false);
+}
+
+fn open_add_user(mut editor: EditorState) {
+    editor.editing_id.set(String::new());
+    editor.user_name.set(String::new());
+    editor.user_username.set(String::new());
+    editor.user_host_name.set(String::new());
+    editor.user_proxy_jump.set(String::new());
+    editor.action_error.set(None);
+    editor.pane.set(EditorPane::AddUser);
+    editor.show_side_panel.set(false);
+}
+
+fn open_edit_user(mut editor: EditorState, id: String) {
+    let view = editor.identity.read().clone();
+    let Some(user) = view.store.users.get(&id) else {
+        editor
+            .action_error
+            .set(Some("The selected user was not found.".to_string()));
+        return;
+    };
+    editor.editing_id.set(id);
+    editor.user_name.set(user.name.clone());
+    editor.user_username.set(user.username.clone());
+    editor.user_host_name.set(user.host_name.clone());
+    editor.user_proxy_jump.set(user.proxy_jump.clone());
+    editor.action_error.set(None);
+    editor.pane.set(EditorPane::EditUser);
+    editor.show_side_panel.set(false);
+}
+
+fn group_form(editor: EditorState) -> impl IntoElement {
+    let title = if *editor.pane.read() == EditorPane::EditGroup {
+        "Edit group"
+    } else {
+        "Add group"
+    };
+    rect()
+        .width(Size::flex(1.))
+        .height(Size::fill())
+        .background(GROUND)
+        .padding(Gaps::new_all(16.))
+        .child(label().text(title).color(TEXT).font_size(18.))
+        .child(form_field("Group name", editor.group_name, true))
+        .child(
+            rect()
+                .horizontal()
+                .padding(Gaps::new(12., 0., 0., 0.))
+                .child(
+                    Button::new()
+                        .on_press(move |_| save_group_form(editor))
+                        .child(label().text("Save group").color(TEXT).font_size(14.)),
+                )
+                .child(
+                    Button::new()
+                        .flat()
+                        .on_press(move |_| open_identity(editor))
+                        .child(label().text("Cancel").color(MUTED).font_size(14.)),
+                ),
+        )
+}
+
+fn tag_form(editor: EditorState) -> impl IntoElement {
+    let title = if *editor.pane.read() == EditorPane::EditTag {
+        "Edit tag"
+    } else {
+        "Add tag"
+    };
+    rect()
+        .width(Size::flex(1.))
+        .height(Size::fill())
+        .background(GROUND)
+        .padding(Gaps::new_all(16.))
+        .child(label().text(title).color(TEXT).font_size(18.))
+        .child(form_field("Tag name", editor.tag_name, true))
+        .child(
+            rect()
+                .horizontal()
+                .padding(Gaps::new(12., 0., 0., 0.))
+                .child(
+                    Button::new()
+                        .on_press(move |_| save_tag_form(editor))
+                        .child(label().text("Save tag").color(TEXT).font_size(14.)),
+                )
+                .child(
+                    Button::new()
+                        .flat()
+                        .on_press(move |_| open_identity(editor))
+                        .child(label().text("Cancel").color(MUTED).font_size(14.)),
+                ),
+        )
+}
+
+fn open_add_group(mut editor: EditorState) {
+    editor.editing_id.set(String::new());
+    editor.group_name.set(String::new());
+    editor.action_error.set(None);
+    editor.pane.set(EditorPane::AddGroup);
+    editor.show_side_panel.set(false);
+}
+
+fn open_edit_group(mut editor: EditorState, id: String) {
+    let view = editor.identity.read().clone();
+    let Some(group) = view.store.groups.get(&id) else {
+        editor
+            .action_error
+            .set(Some("The selected group was not found.".to_string()));
+        return;
+    };
+    editor.editing_id.set(id);
+    editor.group_name.set(group.name.clone());
+    editor.action_error.set(None);
+    editor.pane.set(EditorPane::EditGroup);
+    editor.show_side_panel.set(false);
+}
+
+fn open_add_tag(mut editor: EditorState) {
+    editor.editing_id.set(String::new());
+    editor.tag_name.set(String::new());
+    editor.action_error.set(None);
+    editor.pane.set(EditorPane::AddTag);
+    editor.show_side_panel.set(false);
+}
+
+fn open_edit_tag(mut editor: EditorState, id: String) {
+    let view = editor.identity.read().clone();
+    let Some(tag) = view.store.tags.get(&id) else {
+        editor
+            .action_error
+            .set(Some("The selected tag was not found.".to_string()));
+        return;
+    };
+    editor.editing_id.set(id);
+    editor.tag_name.set(tag.name.clone());
+    editor.action_error.set(None);
+    editor.pane.set(EditorPane::EditTag);
+    editor.show_side_panel.set(false);
+}
+
+fn open_edit_key(mut editor: EditorState, id: String) {
+    let view = editor.identity.read().clone();
+    let Some(key) = view.store.keys.get(&id) else {
+        editor
+            .action_error
+            .set(Some("The selected key was not found.".to_string()));
+        return;
+    };
+    editor.editing_id.set(id);
+    editor.key_name.set(key.name().to_string());
+    match key {
+        identity::SshKeyObject::Path {
+            identity_file_path, ..
+        } => editor.key_path.set(identity_file_path.clone()),
+        identity::SshKeyObject::Encrypted { .. } => editor.key_path.set(String::new()),
+    }
+    editor.action_error.set(None);
+    editor.pane.set(EditorPane::EditKey);
+    editor.show_side_panel.set(false);
+}
+
+fn open_edit_binding(mut editor: EditorState, alias: String) {
+    let view = editor.identity.read().clone();
+    let Some(binding) = view.store.host_bindings.get(&alias) else {
+        editor
+            .action_error
+            .set(Some("The selected host binding was not found.".to_string()));
+        return;
+    };
+    let user_name = binding
+        .user_id
+        .as_deref()
+        .and_then(|id| view.store.users.get(id))
+        .map(|user| user.name.clone())
+        .unwrap_or_default();
+    let key_name = binding
+        .key_refs
+        .iter()
+        .find(|entry| entry.usage == "primary")
+        .or_else(|| binding.key_refs.first())
+        .and_then(|entry| view.store.keys.get(&entry.key_id))
+        .map(|key| key.name().to_string())
+        .unwrap_or_default();
+    editor.binding_alias.set(alias);
+    editor.binding_user.set(user_name);
+    editor.binding_key.set(key_name);
+    editor.binding_jump.set(binding.proxy_jump.clone());
+    editor
+        .binding_command
+        .set(binding.legacy_proxy_command.clone());
+    editor.action_error.set(None);
+    editor.pane.set(EditorPane::EditBinding);
+    editor.show_side_panel.set(false);
+}
+
+fn open_add_binding(mut editor: EditorState) {
+    editor.binding_alias.set(String::new());
+    editor.binding_user.set(String::new());
+    editor.binding_key.set(String::new());
+    editor.binding_jump.set(String::new());
+    editor.binding_command.set(String::new());
+    editor.action_error.set(None);
+    editor.pane.set(EditorPane::AddBinding);
+    editor.show_side_panel.set(false);
+}
+
+fn encrypted_key_form(editor: EditorState) -> impl IntoElement {
+    rect()
+        .width(Size::flex(1.))
+        .height(Size::fill())
+        .background(GROUND)
+        .padding(Gaps::new_all(16.))
+        .child(label().text("Add encrypted key").color(TEXT).font_size(18.))
+        .child(form_field("Key name", editor.key_name, true))
+        .child(multiline_field("Private key", editor.key_private))
+        .child(form_field("Public key", editor.key_public, true))
+        .child(password_field("Passphrase", editor.key_passphrase))
+        .child(
+            rect()
+                .horizontal()
+                .padding(Gaps::new(12., 0., 0., 0.))
+                .child(
+                    Button::new()
+                        .on_press(move |_| save_encrypted_key_form(editor))
+                        .child(
+                            label()
+                                .text("Save encrypted key")
+                                .color(TEXT)
+                                .font_size(14.),
+                        ),
+                )
+                .child(
+                    Button::new()
+                        .flat()
+                        .on_press(move |_| open_identity(editor))
+                        .child(label().text("Cancel").color(MUTED).font_size(14.)),
+                ),
+        )
+}
+
+fn multiline_field(name: &'static str, value: State<String>) -> impl IntoElement {
+    rect()
+        .width(Size::fill())
+        .padding(Gaps::new(8., 0., 0., 0.))
+        .child(label().text(name).color(MUTED).font_size(12.))
+        .child(
+            Input::new(value)
+                .placeholder(name)
+                .multiline(true)
+                .width(Size::fill())
+                .height(Size::px(120.)),
+        )
+}
+
+fn password_field(name: &'static str, value: State<String>) -> impl IntoElement {
+    rect()
+        .width(Size::fill())
+        .padding(Gaps::new(8., 0., 0., 0.))
+        .child(label().text(name).color(MUTED).font_size(12.))
+        .child(
+            Input::new(value)
+                .placeholder(name)
+                .mode(InputMode::new_password())
+                .width(Size::fill()),
+        )
+}
+
+fn unlock_key_form(editor: EditorState) -> impl IntoElement {
+    rect()
+        .width(Size::flex(1.))
+        .height(Size::fill())
+        .background(GROUND)
+        .padding(Gaps::new_all(16.))
+        .child(label().text("Unlock key").color(TEXT).font_size(18.))
+        .child(password_field("Passphrase", editor.key_passphrase))
+        .child(
+            rect()
+                .horizontal()
+                .padding(Gaps::new(12., 0., 0., 0.))
+                .child(
+                    Button::new()
+                        .on_press(move |_| unlock_named_key(editor))
+                        .child(label().text("Unlock key").color(TEXT).font_size(14.)),
+                )
+                .child(
+                    Button::new()
+                        .flat()
+                        .on_press(move |_| open_identity(editor))
+                        .child(label().text("Cancel").color(MUTED).font_size(14.)),
+                ),
+        )
+}
+
+fn open_unlock_key(mut editor: EditorState, name: String) {
+    editor.unlock_key_name.set(name);
+    editor.key_passphrase.set(String::new());
+    editor.action_error.set(None);
+    editor.pane.set(EditorPane::UnlockKey);
+    editor.show_side_panel.set(false);
+}
+
+fn unlock_named_key(mut editor: EditorState) {
+    match identity::unlock_key(
+        &editor.unlock_key_name.read(),
+        &editor.key_passphrase.read(),
+    ) {
+        Ok(()) => {
+            editor.identity.set(load_identity_view());
+            editor.action_error.set(None);
+            editor.pane.set(EditorPane::Identity);
+        }
+        Err(error) => editor.action_error.set(Some(error)),
+    }
+}
+
+fn delete_named_binding(mut editor: EditorState, alias: String) {
+    match identity::delete_host_binding(&alias) {
+        Ok(()) => {
+            editor.identity.set(load_identity_view());
+            editor.action_error.set(None);
+        }
+        Err(error) => editor.action_error.set(Some(error)),
+    }
+}
+
+fn lock_named_key(mut editor: EditorState, name: String) {
+    match identity::lock_key(&name) {
+        Ok(()) => {
+            editor.identity.set(load_identity_view());
+            editor.action_error.set(None);
+        }
+        Err(error) => editor.action_error.set(Some(error)),
+    }
+}
+
+fn save_binding_form(editor: EditorState) {
+    finish_identity_write(
+        editor,
+        identity::save_host_binding(
+            &editor.binding_alias.read(),
+            &editor.binding_user.read(),
+            &editor.binding_key.read(),
+            &editor.binding_jump.read(),
+            &editor.binding_command.read(),
+        ),
+    );
+}
+
+fn open_add_encrypted_key(mut editor: EditorState) {
+    editor.key_name.set(String::new());
+    editor.key_private.set(String::new());
+    editor.key_public.set(String::new());
+    editor.key_passphrase.set(String::new());
+    editor.action_error.set(None);
+    editor.pane.set(EditorPane::AddEncryptedKey);
+    editor.show_side_panel.set(false);
+}
+
+fn save_encrypted_key_form(mut editor: EditorState) {
+    match identity::save_encrypted_key(
+        &editor.key_name.read(),
+        &editor.key_private.read(),
+        &editor.key_public.read(),
+        &editor.key_passphrase.read(),
+    ) {
+        Ok(()) => {
+            editor.identity.set(load_identity_view());
+            editor.action_error.set(None);
+            editor.pane.set(EditorPane::Identity);
+        }
+        Err(error) => editor.action_error.set(Some(error)),
+    }
+}
+
+fn open_add_path_key(mut editor: EditorState) {
+    editor.editing_id.set(String::new());
+    editor.key_name.set(String::new());
+    editor.key_path.set(String::new());
+    editor.action_error.set(None);
+    editor.pane.set(EditorPane::AddPathKey);
+    editor.show_side_panel.set(false);
+}
+
+fn save_path_key_form(editor: EditorState) {
+    let editing_id = editor.editing_id.read().clone();
+    let result = if *editor.pane.read() == EditorPane::EditKey {
+        identity::update_key(
+            &editing_id,
+            &editor.key_name.read(),
+            &editor.key_path.read(),
+        )
+    } else {
+        identity::save_path_key(&editor.key_name.read(), &editor.key_path.read())
+    };
+    finish_identity_write(editor, result);
+}
+
+fn save_user_form(editor: EditorState) {
+    let editing_id = editor.editing_id.read().clone();
+    let existing = if editing_id.is_empty() {
+        None
+    } else {
+        Some(editing_id.as_str())
+    };
+    finish_identity_write(
+        editor,
+        identity::save_user_fields(
+            existing,
+            &editor.user_name.read(),
+            &editor.user_username.read(),
+            &editor.user_host_name.read(),
+            &editor.user_proxy_jump.read(),
+        ),
+    );
+}
+
+fn save_group_form(editor: EditorState) {
+    let editing_id = editor.editing_id.read().clone();
+    let existing = if editing_id.is_empty() {
+        None
+    } else {
+        Some(editing_id.as_str())
+    };
+    finish_identity_write(
+        editor,
+        identity::save_group(existing, &editor.group_name.read()),
+    );
+}
+
+fn save_tag_form(editor: EditorState) {
+    let editing_id = editor.editing_id.read().clone();
+    let existing = if editing_id.is_empty() {
+        None
+    } else {
+        Some(editing_id.as_str())
+    };
+    finish_identity_write(
+        editor,
+        identity::save_tag(existing, &editor.tag_name.read()),
+    );
+}
+
+fn delete_named_user(editor: EditorState, id: String) {
+    finish_identity_write(editor, identity::delete_user(&id));
+}
+
+fn delete_named_group(editor: EditorState, id: String) {
+    finish_identity_write(editor, identity::delete_group(&id));
+}
+
+fn delete_named_tag(editor: EditorState, id: String) {
+    finish_identity_write(editor, identity::delete_tag(&id));
+}
+
+fn delete_named_key(editor: EditorState, id: String) {
+    finish_identity_write(editor, identity::delete_key(&id));
+}
+
+fn finish_identity_write(mut editor: EditorState, result: Result<(), String>) {
+    match result {
+        Ok(()) => {
+            editor.identity.set(load_identity_view());
+            editor.action_error.set(None);
+            editor.pane.set(EditorPane::Identity);
+        }
+        Err(error) => editor.action_error.set(Some(error)),
+    }
 }
 
 fn host_form(editor: EditorState) -> impl IntoElement {
