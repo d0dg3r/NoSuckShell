@@ -1,5 +1,6 @@
 mod hosts;
 mod session;
+mod ssh_edit;
 
 use std::fs;
 use std::path::PathBuf;
@@ -8,8 +9,9 @@ use std::time::Duration;
 
 use freya::prelude::*;
 use freya::terminal::{Terminal, TerminalHandle, TerminalId};
-use hosts::{load_host_list, HostList};
+use hosts::{HostList, load_host_list};
 use session::{host_key_changed, host_key_question_waiting, prepare_session};
+use ssh_edit::HostFields;
 
 const GROUND: (u8, u8, u8) = (14, 18, 24);
 const SIDE: (u8, u8, u8) = (18, 24, 32);
@@ -53,6 +55,31 @@ fn main() {
     );
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum EditorPane {
+    Workspace,
+    Add,
+    Edit,
+    Raw,
+}
+
+#[derive(Clone, Copy)]
+struct EditorState {
+    pane: State<EditorPane>,
+    hosts: State<HostList>,
+    action_error: State<Option<String>>,
+    alias: State<String>,
+    host_name: State<String>,
+    user: State<String>,
+    port: State<String>,
+    identity_file: State<String>,
+    proxy_jump: State<String>,
+    proxy_command: State<String>,
+    raw: State<String>,
+    editing_alias: State<String>,
+    show_side_panel: State<bool>,
+}
+
 #[derive(Clone)]
 struct OpenSession {
     alias: String,
@@ -66,7 +93,22 @@ fn app() -> impl IntoElement {
     let window = Platform::get().current_window();
     let root_size = *window.root_size.read();
     let narrow = root_size.width < NARROW_BREAKPOINT;
-    let show_side_panel = use_state(|| false);
+    let initial_hosts = GlobalContexts::get().get_context::<HostList>();
+    let editor = EditorState {
+        pane: use_state(|| EditorPane::Workspace),
+        hosts: use_state(|| initial_hosts),
+        action_error: use_state(|| None),
+        alias: use_state(String::new),
+        host_name: use_state(String::new),
+        user: use_state(String::new),
+        port: use_state(String::new),
+        identity_file: use_state(String::new),
+        proxy_jump: use_state(String::new),
+        proxy_command: use_state(String::new),
+        raw: use_state(String::new),
+        editing_alias: use_state(String::new),
+        show_side_panel: use_state(|| false),
+    };
     let open_session = use_state(|| None::<OpenSession>);
     let session_error = use_state(|| None::<String>);
     let mut session_tick = use_state(|| 0_u64);
@@ -81,36 +123,41 @@ fn app() -> impl IntoElement {
     });
 
     let body = if narrow {
-        let side_visible = *show_side_panel.read();
+        let side_visible = *editor.show_side_panel.read();
         rect()
             .expanded()
-            .child(narrow_switcher(show_side_panel))
+            .child(narrow_switcher(editor.show_side_panel))
             .child(if side_visible {
-                side_panel(open_session, session_error, show_side_panel, terminal_id).into_element()
+                side_panel(editor, open_session, session_error, terminal_id).into_element()
             } else {
-                split_workspace(open_session).into_element()
+                workspace_pane(editor, open_session).into_element()
             })
     } else {
         rect()
             .horizontal()
             .expanded()
             .child(side_panel(
+                editor,
                 open_session,
                 session_error,
-                show_side_panel,
                 terminal_id,
             ))
-            .child(split_workspace(open_session))
+            .child(workspace_pane(editor, open_session))
     };
 
     let startup = GlobalContexts::get().get_context::<StartupError>();
-    let hosts = GlobalContexts::get().get_context::<HostList>();
+    let hosts = editor.hosts.read();
     let session_message = session_error.read().clone();
     let changed = open_session.read().as_ref().and_then(|session| {
         let text = session.transcript.lock().ok()?.clone();
         host_key_changed(&text).then(|| "The host key has changed.".to_string())
     });
-    let error = startup.0.or(hosts.error).or(session_message).or(changed);
+    let error = startup
+        .0
+        .or(editor.action_error.read().clone())
+        .or(hosts.error.clone())
+        .or(session_message)
+        .or(changed);
 
     rect()
         .expanded()
@@ -173,9 +220,9 @@ fn narrow_switcher(mut show_side_panel: State<bool>) -> impl IntoElement {
 }
 
 fn side_panel(
+    editor: EditorState,
     open_session: State<Option<OpenSession>>,
     session_error: State<Option<String>>,
-    show_side_panel: State<bool>,
     terminal_id: TerminalId,
 ) -> impl IntoElement {
     rect()
@@ -205,24 +252,42 @@ fn side_panel(
         )
         .child(
             rect()
-                .padding(Gaps::new_all(10.))
-                .child(label().text("Hosts").color(MUTED).font_size(12.)),
+                .horizontal()
+                .width(Size::fill())
+                .padding(Gaps::new(8., 10., 4., 10.))
+                .main_align(Alignment::SpaceBetween)
+                .cross_align(Alignment::Center)
+                .child(label().text("Hosts").color(MUTED).font_size(12.))
+                .child(
+                    Button::new()
+                        .flat()
+                        .on_press(move |_| open_add(editor))
+                        .child(label().text("Add host").color(ACCENT).font_size(12.)),
+                ),
+        )
+        .child(
+            rect().padding(Gaps::new(0., 10., 8., 10.)).child(
+                Button::new()
+                    .flat()
+                    .on_press(move |_| open_raw(editor))
+                    .child(label().text("Edit SSH config").color(ACCENT).font_size(12.)),
+            ),
         )
         .child(host_rows(
+            editor,
             open_session,
             session_error,
-            show_side_panel,
             terminal_id,
         ))
 }
 
 fn host_rows(
-    mut open_session: State<Option<OpenSession>>,
-    mut session_error: State<Option<String>>,
-    mut show_side_panel: State<bool>,
+    editor: EditorState,
+    open_session: State<Option<OpenSession>>,
+    session_error: State<Option<String>>,
     terminal_id: TerminalId,
 ) -> impl IntoElement {
-    let list = GlobalContexts::get().get_context::<HostList>();
+    let list = editor.hosts.read().clone();
     let mut rows = rect()
         .width(Size::fill())
         .padding(Gaps::new(0., 10., 8., 10.))
@@ -244,6 +309,8 @@ fn host_rows(
             host.alias, user, host.last_use, favorite_state
         );
         let alias = host.alias.clone();
+        let alias_for_edit = host.alias.clone();
+        let alias_for_delete = host.alias.clone();
         let connect_label = format!("Connect {}", host.alias);
         rows = rows.child(
             rect()
@@ -269,28 +336,65 @@ fn host_rows(
                     ),
                 )
                 .child(
-                    rect().a11y_alt(connect_label).child(
-                        Button::new()
-                            .flat()
-                            .on_press(move |_| {
-                                show_side_panel.set(false);
-                                match open_saved_host(&alias, terminal_id) {
-                                    Ok(session) => {
-                                        session_error.set(None);
-                                        open_session.set(Some(session));
-                                    }
-                                    Err(message) => {
-                                        open_session.set(None);
-                                        session_error.set(Some(message));
-                                    }
-                                }
-                            })
-                            .child(label().text("Connect").color(ACCENT).font_size(12.)),
-                    ),
+                    rect()
+                        .horizontal()
+                        .child(
+                            rect().a11y_alt(connect_label).child(
+                                Button::new()
+                                    .flat()
+                                    .on_press(move |_| {
+                                        connect_saved_host(
+                                            editor,
+                                            open_session,
+                                            session_error,
+                                            terminal_id,
+                                            &alias,
+                                        );
+                                    })
+                                    .child(label().text("Connect").color(ACCENT).font_size(12.)),
+                            ),
+                        )
+                        .child(
+                            Button::new()
+                                .flat()
+                                .on_press(move |_| {
+                                    open_edit(editor, alias_for_edit.clone());
+                                })
+                                .child(label().text("Edit").color(ACCENT).font_size(12.)),
+                        )
+                        .child(
+                            Button::new()
+                                .flat()
+                                .on_press(move |_| {
+                                    delete_listed_host(editor, alias_for_delete.clone());
+                                })
+                                .child(label().text("Delete").color(ACCENT).font_size(12.)),
+                        ),
                 ),
         );
     }
     rows
+}
+
+fn connect_saved_host(
+    mut editor: EditorState,
+    mut open_session: State<Option<OpenSession>>,
+    mut session_error: State<Option<String>>,
+    terminal_id: TerminalId,
+    alias: &str,
+) {
+    editor.pane.set(EditorPane::Workspace);
+    editor.show_side_panel.set(false);
+    match open_saved_host(alias, terminal_id) {
+        Ok(session) => {
+            session_error.set(None);
+            open_session.set(Some(session));
+        }
+        Err(message) => {
+            open_session.set(None);
+            session_error.set(Some(message));
+        }
+    }
 }
 
 fn open_saved_host(alias: &str, terminal_id: TerminalId) -> Result<OpenSession, String> {
@@ -309,6 +413,17 @@ fn open_saved_host(alias: &str, terminal_id: TerminalId) -> Result<OpenSession, 
         handle,
         transcript,
     })
+}
+
+fn workspace_pane(
+    editor: EditorState,
+    open_session: State<Option<OpenSession>>,
+) -> impl IntoElement {
+    match *editor.pane.read() {
+        EditorPane::Workspace => split_workspace(open_session).into_element(),
+        EditorPane::Add | EditorPane::Edit => host_form(editor).into_element(),
+        EditorPane::Raw => raw_editor(editor).into_element(),
+    }
 }
 
 fn split_workspace(open_session: State<Option<OpenSession>>) -> impl IntoElement {
@@ -396,4 +511,177 @@ fn split_workspace(open_session: State<Option<OpenSession>>) -> impl IntoElement
                 ),
         )
         .child(pane)
+}
+
+fn host_form(editor: EditorState) -> impl IntoElement {
+    let adding = *editor.pane.read() == EditorPane::Add;
+    let title = if adding { "Add host" } else { "Edit host" };
+    rect()
+        .width(Size::flex(1.))
+        .height(Size::fill())
+        .background(GROUND)
+        .padding(Gaps::new_all(16.))
+        .child(label().text(title).color(TEXT).font_size(18.))
+        .child(form_field("Host alias", editor.alias, adding))
+        .child(form_field("HostName", editor.host_name, true))
+        .child(form_field("User", editor.user, true))
+        .child(form_field("Port", editor.port, true))
+        .child(form_field("IdentityFile", editor.identity_file, true))
+        .child(form_field("ProxyJump", editor.proxy_jump, true))
+        .child(form_field("ProxyCommand", editor.proxy_command, true))
+        .child(
+            rect()
+                .horizontal()
+                .padding(Gaps::new(12., 0., 0., 0.))
+                .child(
+                    Button::new()
+                        .on_press(move |_| save_form(editor))
+                        .child(label().text("Save host").color(TEXT).font_size(14.)),
+                )
+                .child(
+                    Button::new()
+                        .flat()
+                        .on_press(move |_| close_editor(editor))
+                        .child(label().text("Cancel").color(MUTED).font_size(14.)),
+                ),
+        )
+}
+
+fn form_field(name: &'static str, value: State<String>, enabled: bool) -> impl IntoElement {
+    rect()
+        .width(Size::fill())
+        .padding(Gaps::new(8., 0., 0., 0.))
+        .child(label().text(name).color(MUTED).font_size(12.))
+        .child(
+            Input::new(value)
+                .placeholder(name)
+                .enabled(enabled)
+                .width(Size::fill()),
+        )
+}
+
+fn raw_editor(editor: EditorState) -> impl IntoElement {
+    rect()
+        .width(Size::flex(1.))
+        .height(Size::fill())
+        .background(GROUND)
+        .padding(Gaps::new_all(16.))
+        .child(
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .main_align(Alignment::SpaceBetween)
+                .cross_align(Alignment::Center)
+                .child(label().text("SSH config").color(TEXT).font_size(18.))
+                .child(
+                    rect()
+                        .horizontal()
+                        .child(
+                            Button::new()
+                                .on_press(move |_| save_raw_editor(editor))
+                                .child(label().text("Save SSH config").color(TEXT).font_size(14.)),
+                        )
+                        .child(
+                            Button::new()
+                                .flat()
+                                .on_press(move |_| close_editor(editor))
+                                .child(label().text("Cancel").color(MUTED).font_size(14.)),
+                        ),
+                ),
+        )
+        .child(
+            Input::new(editor.raw)
+                .placeholder("SSH config")
+                .multiline(true)
+                .width(Size::fill())
+                .height(Size::flex(1.)),
+        )
+}
+
+fn open_add(mut editor: EditorState) {
+    editor.alias.set(String::new());
+    editor.host_name.set(String::new());
+    editor.user.set(String::new());
+    editor.port.set(String::new());
+    editor.identity_file.set(String::new());
+    editor.proxy_jump.set(String::new());
+    editor.proxy_command.set(String::new());
+    editor.editing_alias.set(String::new());
+    editor.action_error.set(None);
+    editor.pane.set(EditorPane::Add);
+    editor.show_side_panel.set(false);
+}
+
+fn open_edit(mut editor: EditorState, alias: String) {
+    match hosts::load_fields(&alias) {
+        Ok(fields) => {
+            editor.alias.set(fields.alias);
+            editor.host_name.set(fields.host_name);
+            editor.user.set(fields.user);
+            editor.port.set(fields.port);
+            editor.identity_file.set(fields.identity_file);
+            editor.proxy_jump.set(fields.proxy_jump);
+            editor.proxy_command.set(fields.proxy_command);
+            editor.editing_alias.set(alias);
+            editor.action_error.set(None);
+            editor.pane.set(EditorPane::Edit);
+            editor.show_side_panel.set(false);
+        }
+        Err(error) => editor.action_error.set(Some(error)),
+    }
+}
+
+fn open_raw(mut editor: EditorState) {
+    match hosts::load_raw() {
+        Ok(content) => {
+            editor.raw.set(content);
+            editor.action_error.set(None);
+            editor.pane.set(EditorPane::Raw);
+            editor.show_side_panel.set(false);
+        }
+        Err(error) => editor.action_error.set(Some(error)),
+    }
+}
+
+fn save_form(editor: EditorState) {
+    let fields = HostFields {
+        alias: editor.alias.read().clone(),
+        host_name: editor.host_name.read().clone(),
+        user: editor.user.read().clone(),
+        port: editor.port.read().clone(),
+        identity_file: editor.identity_file.read().clone(),
+        proxy_jump: editor.proxy_jump.read().clone(),
+        proxy_command: editor.proxy_command.read().clone(),
+    };
+    let result = if *editor.pane.read() == EditorPane::Add {
+        hosts::add_host(&fields)
+    } else {
+        hosts::save_fields(&editor.editing_alias.read(), &fields)
+    };
+    finish_write(editor, result);
+}
+
+fn save_raw_editor(editor: EditorState) {
+    let content = editor.raw.read().clone();
+    finish_write(editor, hosts::save_raw(&content));
+}
+
+fn delete_listed_host(editor: EditorState, alias: String) {
+    finish_write(editor, hosts::remove_host(&alias));
+}
+
+fn close_editor(mut editor: EditorState) {
+    editor.pane.set(EditorPane::Workspace);
+    editor.action_error.set(None);
+}
+
+fn finish_write(mut editor: EditorState, result: Result<(), String>) {
+    match result {
+        Ok(()) => {
+            editor.hosts.set(load_host_list());
+            editor.action_error.set(None);
+            editor.pane.set(EditorPane::Workspace);
+        }
+        Err(error) => editor.action_error.set(Some(error)),
+    }
 }

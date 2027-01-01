@@ -62,8 +62,26 @@ fn window_text(pid: u32) -> String {
         .status()
         .expect("pad the window capture");
     assert!(pad.success() && padded.is_file(), "pad the window capture");
+    let readable = std::env::temp_dir().join(format!("nosuckshell-next-session-{pid}-ocr.png"));
+    let boost = Command::new("magick")
+        .args([
+            padded.to_str().unwrap(),
+            "-colorspace",
+            "gray",
+            "-contrast-stretch",
+            "0.2%x0.2%",
+            "-resize",
+            "200%",
+            readable.to_str().unwrap(),
+        ])
+        .status()
+        .expect("prepare the window capture for reading");
+    assert!(
+        boost.success() && readable.is_file(),
+        "prepare the window capture for reading"
+    );
     let ocr = Command::new("tesseract")
-        .args([padded.to_str().unwrap(), "stdout", "--psm", "6"])
+        .args([readable.to_str().unwrap(), "stdout", "--psm", "6"])
         .output()
         .expect("tesseract");
     String::from_utf8_lossy(&ocr.stdout).into_owned()
