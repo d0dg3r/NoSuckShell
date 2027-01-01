@@ -604,11 +604,27 @@ fn side_panel(
                                 .cross_align(Alignment::Center)
                                 .child(label().text("Hosts").color(MUTED).font_size(12.))
                                 .child(
-                                    Button::new()
-                                        .flat()
-                                        .on_press(move |_| open_add(state.editor))
+                                    rect()
+                                        .horizontal()
+                                        .cross_align(Alignment::Center)
                                         .child(
-                                            label().text("Add host").color(ACCENT).font_size(12.),
+                                            Button::new()
+                                                .flat()
+                                                .on_press(move |_| open_quick_connect(state.editor))
+                                                .child(
+                                                    label()
+                                                        .text("Quick connect")
+                                                        .color(ACCENT)
+                                                        .font_size(12.),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new()
+                                                .flat()
+                                                .on_press(move |_| open_add(state.editor))
+                                                .child(
+                                                    label().text("Add host").color(ACCENT).font_size(12.),
+                                                ),
                                         ),
                                 ),
                         )
@@ -650,23 +666,6 @@ fn side_panel(
                         .child(view_row)
                         .child(search_and_filters(state))
                         .child(host_rows(state, open_session, session_error, terminal_id))
-                        .child(
-                            rect()
-                                .horizontal()
-                                .width(Size::fill())
-                                .padding(Gaps::new(0., 10., 8., 10.))
-                                .child(
-                                    Button::new()
-                                        .flat()
-                                        .on_press(move |_| open_quick_connect(state.editor))
-                                        .child(
-                                            label()
-                                                .text("Quick connect")
-                                                .color(ACCENT)
-                                                .font_size(12.),
-                                        ),
-                                ),
-                        )
                         .child(host_organization(state))
                         .child(view_manager(state)),
                 )
@@ -2659,16 +2658,19 @@ fn split_workspace(open_session: State<Option<OpenSession>>) -> impl IntoElement
         let handle = session.handle.clone();
         session_focus.request_focus();
         pane = pane.child(
-            rect().expanded().child(
-                Terminal::new(session.handle.clone())
-                    .font_family("DejaVu Sans Mono")
-                    .a11y_id(session_focus)
-                    .a11y_alt("Session view")
-                    .on_mouse_down(move |_| session_focus.request_focus())
-                    .on_key_down(move |event: Event<KeyboardEventData>| {
-                        let _ = handle.write_key(&event.key, event.modifiers);
-                    }),
-            ),
+            rect()
+                .expanded()
+                .padding(Gaps::new(12., 0., 0., 12.))
+                .child(
+                    Terminal::new(session.handle.clone())
+                        .font_family("DejaVu Sans Mono")
+                        .a11y_id(session_focus)
+                        .a11y_alt("Session view")
+                        .on_mouse_down(move |_| session_focus.request_focus())
+                        .on_key_down(move |event: Event<KeyboardEventData>| {
+                            let _ = handle.write_key(&event.key, event.modifiers);
+                        }),
+                ),
         );
     }
     if trust {
