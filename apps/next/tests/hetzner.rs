@@ -734,6 +734,9 @@ by_token = {
     "nss-test-token-beta": [
         server(77, "Otherbox", "off", "198.51.100.77", "2001:db8:1::77", "cxbox", 2, 4, 40, "fsnbrook", "ubuntuimage"),
     ],
+    "nss-test-token-gamma": [
+        server(88, "Thirdbox", "off", "198.51.100.88", "2001:db8:1::88", "cxthird", 2, 4, 40, "ashbrook", "rockimage"),
+    ],
 }
 
 class Handler(BaseHTTPRequestHandler):
@@ -1182,6 +1185,50 @@ fn a_hetzner_token_is_encrypted_when_a_master_key_is_present() {
 }
 
 #[test]
+fn a_hetzner_token_is_encrypted_with_the_ssh_directory_master_key() {
+    let home = IsolatedHome::new();
+    let ssh_dir = home.path().join(".ssh");
+    fs::create_dir_all(&ssh_dir).expect("ssh directory");
+    let key_path = ssh_dir.join("nosuckshell.master.key");
+    fs::write(&key_path, "nss-test-master-key\n").expect("ssh directory master key");
+
+    let app = start_app(home);
+    let pid = app.child.id();
+    wait_for_window(pid);
+    let mut text = open_hetzner_cloud(pid);
+    add_hetzner_project(pid, "Laboratory", "nss-test-token-alpha");
+
+    let saved = wait_until(Duration::from_secs(8), || {
+        text = visible_text(pid);
+        text.contains("laboratory") && text.contains("webone")
+    });
+    assert!(
+        saved,
+        "the encrypted project can still list servers, got: {text}"
+    );
+    assert!(
+        !text.contains("nsstesttokenalpha"),
+        "the stored token is not shown, got: {text}"
+    );
+    let stored =
+        fs::read_to_string(app.home.next_dir().join("hetzner.json")).expect("hetzner file");
+    assert!(
+        !stored.contains("nss-test-token-alpha"),
+        "the token is not stored in plain text when the SSH directory master key is present"
+    );
+    assert!(stored.contains("Laboratory"), "the project name is stored");
+    assert_eq!(
+        fs::read_to_string(&key_path).unwrap(),
+        "nss-test-master-key\n",
+        "reading the SSH directory master key leaves that file unchanged"
+    );
+    assert!(
+        !app.home.next_dir().join("nosuckshell.master.key").exists(),
+        "saving a token does not copy or invent a master key"
+    );
+}
+
+#[test]
 fn a_missing_master_key_does_not_invent_a_key_and_asks_for_the_token_again() {
     let home = IsolatedHome::new();
     fs::create_dir_all(home.next_dir()).expect("next data directory");
@@ -1310,5 +1357,103 @@ fn hetzner_api_calls_do_not_use_an_http_proxy() {
     assert!(
         seen.contains("nss-test-token-alpha"),
         "the stand-in received the API call directly"
+    );
+}
+
+fn add_hetzner_project(pid: u32, name: &str, token: &str) {
+    click_label(pid, "addproject");
+    let mut text = String::new();
+    let form_open = wait_until(Duration::from_secs(4), || {
+        text = visible_text(pid);
+        text.contains("projectname") && text.contains("save")
+    });
+    assert!(form_open, "the add-project form is shown, got: {text}");
+    click_last_label(pid, "projectname");
+    type_text(name);
+    click_last_label(pid, "apitoken");
+    type_text(token);
+    click_label(pid, "save");
+    let saved = wait_until(Duration::from_secs(8), || {
+        text = visible_text(pid);
+        text.contains(&name.to_lowercase())
+    });
+    assert!(saved, "the added project {name} is shown, got: {text}");
+}
+
+#[test]
+fn removing_a_hetzner_project_and_adding_another_keeps_the_remaining_projects_apart() {
+    let home = IsolatedHome::new();
+    let app = start_app(home);
+    let pid = app.child.id();
+    wait_for_window(pid);
+    let mut text = open_hetzner_cloud(pid);
+
+    add_hetzner_project(pid, "Laboratory", "nss-test-token-alpha");
+    add_hetzner_project(pid, "Workshop", "nss-test-token-beta");
+    let both = wait_until(Duration::from_secs(8), || {
+        text = visible_text(pid);
+        text.contains("laboratory") && text.contains("workshop")
+    });
+    assert!(both, "both projects are shown, got: {text}");
+
+    click_label(pid, "removeproject");
+    let asked = wait_until(Duration::from_secs(4), || {
+        text = visible_text(pid);
+        text.contains("confirmremove")
+    });
+    assert!(asked, "removing a project asks first, got: {text}");
+    click_label(pid, "confirmremove");
+    let removed = wait_until(Duration::from_secs(8), || {
+        text = visible_text(pid);
+        !text.contains("laboratory") && text.contains("workshop")
+    });
+    assert!(removed, "the confirmed project is removed, got: {text}");
+
+    add_hetzner_project(pid, "Harbor", "nss-test-token-gamma");
+    let kept = wait_until(Duration::from_secs(8), || {
+        text = visible_text(pid);
+        text.contains("workshop") && text.contains("harbor") && !text.contains("laboratory")
+    });
+    assert!(
+        kept,
+        "the remaining project and the new project are both shown, got: {text}"
+    );
+
+    let stored =
+        fs::read_to_string(app.home.next_dir().join("hetzner.json")).expect("hetzner file");
+    let parsed: serde_json::Value = serde_json::from_str(&stored).expect("hetzner json");
+    let projects = parsed
+        .get("projects")
+        .and_then(|value| value.as_array())
+        .expect("stored projects");
+    assert_eq!(projects.len(), 2, "two projects remain stored");
+    let ids: Vec<&str> = projects
+        .iter()
+        .filter_map(|project| project.get("id").and_then(|value| value.as_str()))
+        .collect();
+    assert_eq!(ids.len(), 2, "each remaining project has an id");
+    assert_ne!(ids[0], ids[1], "remaining projects keep distinct ids");
+
+    let workshop_ready = wait_until(Duration::from_secs(8), || {
+        text = visible_text(pid);
+        text.contains("otherbox")
+    });
+    assert!(
+        workshop_ready,
+        "the remaining project still lists its own servers, got: {text}"
+    );
+    assert!(
+        !text.contains("thirdbox"),
+        "the remaining project does not use the new project's token, got: {text}"
+    );
+
+    click_label(pid, "usethisproject");
+    let harbor_ready = wait_until(Duration::from_secs(8), || {
+        text = visible_text(pid);
+        text.contains("thirdbox") && !text.contains("otherbox")
+    });
+    assert!(
+        harbor_ready,
+        "the new project lists its own servers with its own token, got: {text}"
     );
 }

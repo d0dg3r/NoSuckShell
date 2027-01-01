@@ -49,14 +49,7 @@ pub fn load_state(data_dir: &Path) -> HetznerState {
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
-fn master_key(data_dir: &Path) -> Option<String> {
-    if let Ok(value) = std::env::var("NOSUCKSHELL_MASTER_KEY") {
-        let trimmed = value.trim().to_string();
-        if !trimmed.is_empty() {
-            return Some(trimmed);
-        }
-    }
-    let path = data_dir.join("nosuckshell.master.key");
+fn read_master_key_file(path: &Path) -> Option<String> {
     let raw = fs::read_to_string(path).ok()?;
     let trimmed = raw.trim().to_string();
     if trimmed.is_empty() {
@@ -64,6 +57,21 @@ fn master_key(data_dir: &Path) -> Option<String> {
     } else {
         Some(trimmed)
     }
+}
+
+fn master_key(data_dir: &Path) -> Option<String> {
+    if let Ok(value) = std::env::var("NOSUCKSHELL_MASTER_KEY") {
+        let trimmed = value.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    if let Some(secret) = read_master_key_file(&data_dir.join("nosuckshell.master.key")) {
+        return Some(secret);
+    }
+    // Until takeover copies the secret, the old key stays in the chosen SSH directory.
+    let ssh_dir = crate::hosts::ssh_directory().ok()?;
+    read_master_key_file(&ssh_dir.join("nosuckshell.master.key"))
 }
 
 fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
@@ -402,6 +410,17 @@ pub fn list_servers(data_dir: &Path) -> Result<Vec<HetznerServer>, String> {
     Ok(servers)
 }
 
+fn unused_project_id(state: &HetznerState) -> String {
+    let mut index = 1u32;
+    loop {
+        let id = format!("project-{index}");
+        if !state.projects.iter().any(|project| project.id == id) {
+            return id;
+        }
+        index += 1;
+    }
+}
+
 pub fn add_project(data_dir: &Path, name: &str, token: &str) -> Result<HetznerState, String> {
     let name = name.trim();
     let token = token.trim();
@@ -412,7 +431,7 @@ pub fn add_project(data_dir: &Path, name: &str, token: &str) -> Result<HetznerSt
         return Err("API token is required.".to_string());
     }
     let mut state = load_state(data_dir);
-    let id = format!("project-{}", state.projects.len() + 1);
+    let id = unused_project_id(&state);
     state.projects.push(StoredProject {
         id: id.clone(),
         name: name.to_string(),
