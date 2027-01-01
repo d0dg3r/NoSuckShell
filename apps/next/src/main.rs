@@ -1,26 +1,25 @@
 mod hosts;
 mod session;
+mod split;
 mod ssh_edit;
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use freya::prelude::*;
-use freya::terminal::{Terminal, TerminalHandle, TerminalId};
 use hosts::{HostList, load_host_list};
-use session::{host_key_changed, host_key_question_waiting, prepare_session};
+use split::{WorkspaceState, connect_focused, split_workspace};
 use ssh_edit::HostFields;
 
-const GROUND: (u8, u8, u8) = (14, 18, 24);
+pub(crate) const GROUND: (u8, u8, u8) = (14, 18, 24);
 const SIDE: (u8, u8, u8) = (18, 24, 32);
 const CHROME: (u8, u8, u8) = (10, 13, 18);
-const PANE: (u8, u8, u8) = (11, 16, 22);
-const TEXT: (u8, u8, u8) = (213, 221, 232);
-const MUTED: (u8, u8, u8) = (142, 160, 184);
-const ACCENT: (u8, u8, u8) = (126, 182, 255);
-const LINE: (u8, u8, u8) = (36, 48, 68);
+pub(crate) const PANE: (u8, u8, u8) = (11, 16, 22);
+pub(crate) const TEXT: (u8, u8, u8) = (213, 221, 232);
+pub(crate) const MUTED: (u8, u8, u8) = (142, 160, 184);
+pub(crate) const ACCENT: (u8, u8, u8) = (126, 182, 255);
+pub(crate) const LINE: (u8, u8, u8) = (36, 48, 68);
 const NARROW_BREAKPOINT: f32 = 900.;
 
 fn next_data_dir() -> PathBuf {
@@ -80,13 +79,6 @@ struct EditorState {
     show_side_panel: State<bool>,
 }
 
-#[derive(Clone)]
-struct OpenSession {
-    alias: String,
-    handle: TerminalHandle,
-    transcript: Arc<Mutex<String>>,
-}
-
 fn app() -> impl IntoElement {
     use_init_theme(dark_theme);
 
@@ -109,10 +101,17 @@ fn app() -> impl IntoElement {
         editing_alias: use_state(String::new),
         show_side_panel: use_state(|| false),
     };
-    let open_session = use_state(|| None::<OpenSession>);
-    let session_error = use_state(|| None::<String>);
+    let workspace = WorkspaceState {
+        tree: use_state(|| split::SplitNode::Pane {
+            id: 1,
+            session: None,
+        }),
+        focused: use_state(|| 1),
+        next_id: use_state(|| 2),
+        session_error: use_state(|| None),
+        alt_held: use_state(|| false),
+    };
     let mut session_tick = use_state(|| 0_u64);
-    let terminal_id = use_hook(TerminalId::new);
     let _ = session_tick.read();
     use_future(move || async move {
         loop {
@@ -128,30 +127,26 @@ fn app() -> impl IntoElement {
             .expanded()
             .child(narrow_switcher(editor.show_side_panel))
             .child(if side_visible {
-                side_panel(editor, open_session, session_error, terminal_id).into_element()
+                side_panel(editor, workspace).into_element()
             } else {
-                workspace_pane(editor, open_session).into_element()
+                workspace_pane(editor, workspace).into_element()
             })
     } else {
         rect()
             .horizontal()
             .expanded()
-            .child(side_panel(
-                editor,
-                open_session,
-                session_error,
-                terminal_id,
-            ))
-            .child(workspace_pane(editor, open_session))
+            .child(side_panel(editor, workspace))
+            .child(workspace_pane(editor, workspace))
     };
 
     let startup = GlobalContexts::get().get_context::<StartupError>();
     let hosts = editor.hosts.read();
-    let session_message = session_error.read().clone();
-    let changed = open_session.read().as_ref().and_then(|session| {
-        let text = session.transcript.lock().ok()?.clone();
-        host_key_changed(&text).then(|| "The host key has changed.".to_string())
-    });
+    let session_message = workspace.session_error.read().clone();
+    let changed = workspace
+        .tree
+        .read()
+        .any_host_key_changed()
+        .then(|| "The host key has changed.".to_string());
     let error = startup
         .0
         .or(editor.action_error.read().clone())
@@ -159,11 +154,22 @@ fn app() -> impl IntoElement {
         .or(session_message)
         .or(changed);
 
+    let mut alt_held = workspace.alt_held;
     rect()
         .expanded()
         .content(Content::Flex)
         .background(GROUND)
         .color(TEXT)
+        .on_global_key_down(move |event: Event<KeyboardEventData>| {
+            if matches!(event.key, Key::Named(NamedKey::Alt | NamedKey::AltGraph)) {
+                alt_held.set(true);
+            }
+        })
+        .on_global_key_up(move |event: Event<KeyboardEventData>| {
+            if matches!(event.key, Key::Named(NamedKey::Alt | NamedKey::AltGraph)) {
+                alt_held.set(false);
+            }
+        })
         .child(
             rect()
                 .width(Size::fill())
@@ -219,12 +225,7 @@ fn narrow_switcher(mut show_side_panel: State<bool>) -> impl IntoElement {
         )
 }
 
-fn side_panel(
-    editor: EditorState,
-    open_session: State<Option<OpenSession>>,
-    session_error: State<Option<String>>,
-    terminal_id: TerminalId,
-) -> impl IntoElement {
+fn side_panel(editor: EditorState, workspace: WorkspaceState) -> impl IntoElement {
     rect()
         .width(Size::px(292.))
         .height(Size::fill())
@@ -273,20 +274,10 @@ fn side_panel(
                     .child(label().text("Edit SSH config").color(ACCENT).font_size(12.)),
             ),
         )
-        .child(host_rows(
-            editor,
-            open_session,
-            session_error,
-            terminal_id,
-        ))
+        .child(host_rows(editor, workspace))
 }
 
-fn host_rows(
-    editor: EditorState,
-    open_session: State<Option<OpenSession>>,
-    session_error: State<Option<String>>,
-    terminal_id: TerminalId,
-) -> impl IntoElement {
+fn host_rows(editor: EditorState, workspace: WorkspaceState) -> impl IntoElement {
     let list = editor.hosts.read().clone();
     let mut rows = rect()
         .width(Size::fill())
@@ -309,208 +300,82 @@ fn host_rows(
             host.alias, user, host.last_use, favorite_state
         );
         let alias = host.alias.clone();
+        let alias_for_drag = host.alias.clone();
         let alias_for_edit = host.alias.clone();
         let alias_for_delete = host.alias.clone();
         let connect_label = format!("Connect {}", host.alias);
         rows = rows.child(
-            rect()
-                .width(Size::fill())
-                .padding(Gaps::new(6., 0., 8., 0.))
-                .a11y_role(AccessibilityRole::ListItem)
-                .a11y_alt(row_label)
-                .a11y_focusable(true)
-                .child(label().text(host.alias.clone()).color(TEXT).font_size(14.))
-                .child(label().text(user).color(MUTED).font_size(12.))
-                .child(
-                    label()
-                        .text(format!("Last use {}", host.last_use))
-                        .color(MUTED)
-                        .font_size(12.),
-                )
-                .child(
-                    Button::new().flat().child(
+            DragZone::new(alias_for_drag).child(
+                rect()
+                    .width(Size::fill())
+                    .padding(Gaps::new(6., 0., 8., 0.))
+                    .a11y_role(AccessibilityRole::ListItem)
+                    .a11y_alt(row_label)
+                    .a11y_focusable(true)
+                    .child(label().text(host.alias.clone()).color(TEXT).font_size(14.))
+                    .child(label().text(user).color(MUTED).font_size(12.))
+                    .child(
                         label()
-                            .text("Favorite")
-                            .color(if host.favorite { ACCENT } else { MUTED })
+                            .text(format!("Last use {}", host.last_use))
+                            .color(MUTED)
                             .font_size(12.),
-                    ),
-                )
-                .child(
-                    rect()
-                        .horizontal()
-                        .child(
-                            rect().a11y_alt(connect_label).child(
+                    )
+                    .child(
+                        Button::new().flat().child(
+                            label()
+                                .text("Favorite")
+                                .color(if host.favorite { ACCENT } else { MUTED })
+                                .font_size(12.),
+                        ),
+                    )
+                    .child(
+                        rect()
+                            .horizontal()
+                            .child(
+                                rect().a11y_alt(connect_label).child(
+                                    Button::new()
+                                        .flat()
+                                        .on_press(move |_| {
+                                            connect_saved_host(editor, workspace, &alias);
+                                        })
+                                        .child(label().text("Connect").color(ACCENT).font_size(12.)),
+                                ),
+                            )
+                            .child(
                                 Button::new()
                                     .flat()
                                     .on_press(move |_| {
-                                        connect_saved_host(
-                                            editor,
-                                            open_session,
-                                            session_error,
-                                            terminal_id,
-                                            &alias,
-                                        );
+                                        open_edit(editor, alias_for_edit.clone());
                                     })
-                                    .child(label().text("Connect").color(ACCENT).font_size(12.)),
+                                    .child(label().text("Edit").color(ACCENT).font_size(12.)),
+                            )
+                            .child(
+                                Button::new()
+                                    .flat()
+                                    .on_press(move |_| {
+                                        delete_listed_host(editor, alias_for_delete.clone());
+                                    })
+                                    .child(label().text("Delete").color(ACCENT).font_size(12.)),
                             ),
-                        )
-                        .child(
-                            Button::new()
-                                .flat()
-                                .on_press(move |_| {
-                                    open_edit(editor, alias_for_edit.clone());
-                                })
-                                .child(label().text("Edit").color(ACCENT).font_size(12.)),
-                        )
-                        .child(
-                            Button::new()
-                                .flat()
-                                .on_press(move |_| {
-                                    delete_listed_host(editor, alias_for_delete.clone());
-                                })
-                                .child(label().text("Delete").color(ACCENT).font_size(12.)),
-                        ),
-                ),
+                    ),
+            ),
         );
     }
     rows
 }
 
-fn connect_saved_host(
-    mut editor: EditorState,
-    mut open_session: State<Option<OpenSession>>,
-    mut session_error: State<Option<String>>,
-    terminal_id: TerminalId,
-    alias: &str,
-) {
+fn connect_saved_host(mut editor: EditorState, workspace: WorkspaceState, alias: &str) {
     editor.pane.set(EditorPane::Workspace);
     editor.show_side_panel.set(false);
-    match open_saved_host(alias, terminal_id) {
-        Ok(session) => {
-            session_error.set(None);
-            open_session.set(Some(session));
-        }
-        Err(message) => {
-            open_session.set(None);
-            session_error.set(Some(message));
-        }
-    }
+    connect_focused(workspace, alias);
 }
 
-fn open_saved_host(alias: &str, terminal_id: TerminalId) -> Result<OpenSession, String> {
-    let backend = prepare_session(alias)?;
-    let transcript = backend.transcript();
-    let handle = TerminalHandle::new(terminal_id, backend, None).map_err(|error| {
-        let message = error.to_string();
-        if message.contains("ssh client was not found") {
-            "The ssh client was not found.".to_string()
-        } else {
-            "The SSH session could not be started.".to_string()
-        }
-    })?;
-    Ok(OpenSession {
-        alias: alias.to_string(),
-        handle,
-        transcript,
-    })
-}
-
-fn workspace_pane(
-    editor: EditorState,
-    open_session: State<Option<OpenSession>>,
-) -> impl IntoElement {
+fn workspace_pane(editor: EditorState, workspace: WorkspaceState) -> impl IntoElement {
     match *editor.pane.read() {
-        EditorPane::Workspace => split_workspace(open_session).into_element(),
+        EditorPane::Workspace => split_workspace(workspace).into_element(),
         EditorPane::Add | EditorPane::Edit => host_form(editor).into_element(),
         EditorPane::Raw => raw_editor(editor).into_element(),
     }
-}
-
-fn split_workspace(open_session: State<Option<OpenSession>>) -> impl IntoElement {
-    let session_focus = use_a11y();
-    let session = open_session.read().clone();
-    let title = session
-        .as_ref()
-        .map(|session| session.alias.clone())
-        .unwrap_or_else(|| "Split workspace".to_string());
-    let trust = session.as_ref().is_some_and(|session| {
-        session
-            .transcript
-            .lock()
-            .map(|text| host_key_question_waiting(&text))
-            .unwrap_or(false)
-    });
-    let mut pane = rect()
-        .expanded()
-        .background(PANE)
-        .a11y_role(AccessibilityRole::Group)
-        .a11y_alt("Session view")
-        .border(
-            Border::new()
-                .fill(LINE)
-                .width(1.)
-                .alignment(BorderAlignment::Inner),
-        );
-    if let Some(session) = session.clone() {
-        let handle = session.handle.clone();
-        session_focus.request_focus();
-        pane = pane.child(
-            rect().expanded().child(
-                Terminal::new(session.handle.clone())
-                    .font_family("DejaVu Sans Mono")
-                    .a11y_id(session_focus)
-                    .a11y_alt("Session view")
-                    .on_mouse_down(move |_| session_focus.request_focus())
-                    .on_key_down(move |event: Event<KeyboardEventData>| {
-                        let _ = handle.write_key(&event.key, event.modifiers);
-                    }),
-            ),
-        );
-    }
-    if trust {
-        let handle = session.as_ref().map(|session| session.handle.clone());
-        pane = pane.child(
-            rect().a11y_alt("Trust host").child(
-                Button::new()
-                    .on_press(move |_| {
-                        if let Some(handle) = handle.as_ref() {
-                            let _ = handle.write(b"yes\n");
-                        }
-                    })
-                    .child(label().text("Trust host").color(TEXT).font_size(14.)),
-            ),
-        );
-    }
-
-    rect()
-        .width(Size::flex(1.))
-        .height(Size::fill())
-        .background(GROUND)
-        .a11y_role(AccessibilityRole::Group)
-        .a11y_alt("Split workspace")
-        .child(
-            rect()
-                .width(Size::fill())
-                .height(Size::px(36.))
-                .padding(Gaps::new(0., 10., 0., 10.))
-                .main_align(Alignment::Center)
-                .cross_align(Alignment::Start)
-                .background((24, 34, 48))
-                .child(
-                    label()
-                        .text(title)
-                        .color(TEXT)
-                        .font_size(16.)
-                        .font_weight(FontWeight::SEMI_BOLD),
-                )
-                .child(
-                    rect()
-                        .width(Size::fill())
-                        .height(Size::px(2.))
-                        .background(ACCENT),
-                ),
-        )
-        .child(pane)
 }
 
 fn host_form(editor: EditorState) -> impl IntoElement {
