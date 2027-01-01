@@ -1,13 +1,18 @@
 mod hetzner;
 mod hosts;
+mod session;
 mod ssh_edit;
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use freya::prelude::*;
+use freya::terminal::{Terminal, TerminalHandle, TerminalId};
 use hetzner::HetznerState;
 use hosts::{HostList, load_host_list};
+use session::{host_key_changed, host_key_question_waiting, prepare_session};
 use ssh_edit::HostFields;
 
 const GROUND: (u8, u8, u8) = (14, 18, 24);
@@ -89,6 +94,13 @@ struct EditorState {
     show_side_panel: State<bool>,
 }
 
+#[derive(Clone)]
+struct OpenSession {
+    alias: String,
+    handle: TerminalHandle,
+    transcript: Arc<Mutex<String>>,
+}
+
 fn app() -> impl IntoElement {
     use_init_theme(dark_theme);
 
@@ -123,6 +135,18 @@ fn app() -> impl IntoElement {
     let server_search = use_state(String::new);
     let favorites_only = use_state(|| false);
     let pending_power = use_state(|| None::<(String, String)>);
+    let open_session = use_state(|| None::<OpenSession>);
+    let session_error = use_state(|| None::<String>);
+    let mut session_tick = use_state(|| 0_u64);
+    let terminal_id = use_hook(TerminalId::new);
+    let _ = session_tick.read();
+    use_future(move || async move {
+        loop {
+            timer(Duration::from_millis(200)).await;
+            let next = session_tick.peek().wrapping_add(1);
+            session_tick.set(next);
+        }
+    });
 
     let body = if narrow {
         let side_visible = *editor.show_side_panel.read();
@@ -144,10 +168,13 @@ fn app() -> impl IntoElement {
                     server_search,
                     favorites_only,
                     pending_power,
+                    open_session,
+                    session_error,
+                    terminal_id,
                 )
                 .into_element()
             } else {
-                workspace_pane(editor).into_element()
+                workspace_pane(editor, open_session).into_element()
             })
     } else {
         rect()
@@ -167,16 +194,26 @@ fn app() -> impl IntoElement {
                 server_search,
                 favorites_only,
                 pending_power,
+                open_session,
+                session_error,
+                terminal_id,
             ))
-            .child(workspace_pane(editor))
+            .child(workspace_pane(editor, open_session))
     };
 
     let startup = GlobalContexts::get().get_context::<StartupError>();
     let hosts = editor.hosts.read();
+    let session_message = session_error.read().clone();
+    let changed = open_session.read().as_ref().and_then(|session| {
+        let text = session.transcript.lock().ok()?.clone();
+        host_key_changed(&text).then(|| "The host key has changed.".to_string())
+    });
     let error = startup
         .0
         .or(editor.action_error.read().clone())
-        .or(hosts.error.clone());
+        .or(hosts.error.clone())
+        .or(session_message)
+        .or(changed);
 
     rect()
         .expanded()
@@ -252,6 +289,9 @@ fn side_panel(
     server_search: State<String>,
     favorites_only: State<bool>,
     pending_power: State<Option<(String, String)>>,
+    open_session: State<Option<OpenSession>>,
+    session_error: State<Option<String>>,
+    terminal_id: TerminalId,
 ) -> impl IntoElement {
     let view = *side_view.read();
     rect()
@@ -345,7 +385,12 @@ fn side_panel(
                             .child(label().text("Edit SSH config").color(ACCENT).font_size(12.)),
                     ),
                 )
-                .child(host_rows(editor))
+                .child(host_rows(
+                    editor,
+                    open_session,
+                    session_error,
+                    terminal_id,
+                ))
                 .into_element(),
             SideView::HetznerCloud => hetzner_panel(
                 hetzner_state,
@@ -773,7 +818,12 @@ fn run_server_action(
     });
 }
 
-fn host_rows(editor: EditorState) -> impl IntoElement {
+fn host_rows(
+    editor: EditorState,
+    open_session: State<Option<OpenSession>>,
+    session_error: State<Option<String>>,
+    terminal_id: TerminalId,
+) -> impl IntoElement {
     let list = editor.hosts.read().clone();
     let mut rows = rect()
         .width(Size::fill())
@@ -795,8 +845,10 @@ fn host_rows(editor: EditorState) -> impl IntoElement {
             "{}, user {}, last use {}, {}",
             host.alias, user, host.last_use, favorite_state
         );
+        let alias = host.alias.clone();
         let alias_for_edit = host.alias.clone();
         let alias_for_delete = host.alias.clone();
+        let connect_label = format!("Connect {}", host.alias);
         rows = rows.child(
             rect()
                 .width(Size::fill())
@@ -824,6 +876,22 @@ fn host_rows(editor: EditorState) -> impl IntoElement {
                     rect()
                         .horizontal()
                         .child(
+                            rect().a11y_alt(connect_label).child(
+                                Button::new()
+                                    .flat()
+                                    .on_press(move |_| {
+                                        connect_saved_host(
+                                            editor,
+                                            open_session,
+                                            session_error,
+                                            terminal_id,
+                                            &alias,
+                                        );
+                                    })
+                                    .child(label().text("Connect").color(ACCENT).font_size(12.)),
+                            ),
+                        )
+                        .child(
                             Button::new()
                                 .flat()
                                 .on_press(move |_| {
@@ -845,15 +913,112 @@ fn host_rows(editor: EditorState) -> impl IntoElement {
     rows
 }
 
-fn workspace_pane(editor: EditorState) -> impl IntoElement {
+fn connect_saved_host(
+    mut editor: EditorState,
+    mut open_session: State<Option<OpenSession>>,
+    mut session_error: State<Option<String>>,
+    terminal_id: TerminalId,
+    alias: &str,
+) {
+    editor.pane.set(EditorPane::Workspace);
+    editor.show_side_panel.set(false);
+    match open_saved_host(alias, terminal_id) {
+        Ok(session) => {
+            session_error.set(None);
+            open_session.set(Some(session));
+        }
+        Err(message) => {
+            open_session.set(None);
+            session_error.set(Some(message));
+        }
+    }
+}
+
+fn open_saved_host(alias: &str, terminal_id: TerminalId) -> Result<OpenSession, String> {
+    let backend = prepare_session(alias)?;
+    let transcript = backend.transcript();
+    let handle = TerminalHandle::new(terminal_id, backend, None).map_err(|error| {
+        let message = error.to_string();
+        if message.contains("ssh client was not found") {
+            "The ssh client was not found.".to_string()
+        } else {
+            "The SSH session could not be started.".to_string()
+        }
+    })?;
+    Ok(OpenSession {
+        alias: alias.to_string(),
+        handle,
+        transcript,
+    })
+}
+
+fn workspace_pane(
+    editor: EditorState,
+    open_session: State<Option<OpenSession>>,
+) -> impl IntoElement {
     match *editor.pane.read() {
-        EditorPane::Workspace => split_workspace().into_element(),
+        EditorPane::Workspace => split_workspace(open_session).into_element(),
         EditorPane::Add | EditorPane::Edit => host_form(editor).into_element(),
         EditorPane::Raw => raw_editor(editor).into_element(),
     }
 }
 
-fn split_workspace() -> impl IntoElement {
+fn split_workspace(open_session: State<Option<OpenSession>>) -> impl IntoElement {
+    let session_focus = use_a11y();
+    let session = open_session.read().clone();
+    let title = session
+        .as_ref()
+        .map(|session| session.alias.clone())
+        .unwrap_or_else(|| "Split workspace".to_string());
+    let trust = session.as_ref().is_some_and(|session| {
+        session
+            .transcript
+            .lock()
+            .map(|text| host_key_question_waiting(&text))
+            .unwrap_or(false)
+    });
+    let mut pane = rect()
+        .expanded()
+        .background(PANE)
+        .a11y_role(AccessibilityRole::Group)
+        .a11y_alt("Session view")
+        .border(
+            Border::new()
+                .fill(LINE)
+                .width(1.)
+                .alignment(BorderAlignment::Inner),
+        );
+    if let Some(session) = session.clone() {
+        let handle = session.handle.clone();
+        session_focus.request_focus();
+        pane = pane.child(
+            rect().expanded().child(
+                Terminal::new(session.handle.clone())
+                    .font_family("DejaVu Sans Mono")
+                    .a11y_id(session_focus)
+                    .a11y_alt("Session view")
+                    .on_mouse_down(move |_| session_focus.request_focus())
+                    .on_key_down(move |event: Event<KeyboardEventData>| {
+                        let _ = handle.write_key(&event.key, event.modifiers);
+                    }),
+            ),
+        );
+    }
+    if trust {
+        let handle = session.as_ref().map(|session| session.handle.clone());
+        pane = pane.child(
+            rect().a11y_alt("Trust host").child(
+                Button::new()
+                    .on_press(move |_| {
+                        if let Some(handle) = handle.as_ref() {
+                            let _ = handle.write(b"yes\n");
+                        }
+                    })
+                    .child(label().text("Trust host").color(TEXT).font_size(14.)),
+            ),
+        );
+    }
+
     rect()
         .width(Size::flex(1.))
         .height(Size::fill())
@@ -870,7 +1035,7 @@ fn split_workspace() -> impl IntoElement {
                 .background((24, 34, 48))
                 .child(
                     label()
-                        .text("Split workspace")
+                        .text(title)
                         .color(TEXT)
                         .font_size(16.)
                         .font_weight(FontWeight::SEMI_BOLD),
@@ -882,14 +1047,7 @@ fn split_workspace() -> impl IntoElement {
                         .background(ACCENT),
                 ),
         )
-        .child(
-            rect().expanded().background(PANE).border(
-                Border::new()
-                    .fill(LINE)
-                    .width(1.)
-                    .alignment(BorderAlignment::Inner),
-            ),
-        )
+        .child(pane)
 }
 
 fn host_form(editor: EditorState) -> impl IntoElement {
