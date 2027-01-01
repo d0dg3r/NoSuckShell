@@ -382,13 +382,25 @@ def find_app():
             continue
     return None
 
+SIDE_PANEL_ENTRIES = {
+    "Search hosts",
+    "Port filter",
+    "Tag filter",
+    "Default user",
+    "Host tags",
+    "View name",
+    "Filter value",
+}
+
 def walk(node):
     if node is None:
         return None
     try:
         role = (node.get_role_name() or "").lower()
+        name = node.get_name() or ""
         if "multiline" in role or role in ("text", "entry"):
-            return node
+            if name not in SIDE_PANEL_ENTRIES:
+                return node
         for index in range(node.get_child_count()):
             found = walk(node.get_child_at_index(index))
             if found is not None:

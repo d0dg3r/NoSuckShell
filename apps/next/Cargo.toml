@@ -6,11 +6,23 @@ license = "MIT"
 description = "NoSuckShell Next desktop app"
 
 [dependencies]
+argon2 = "=0.5.3"
+base64 = "=0.22.1"
+chacha20poly1305 = "=0.10.1"
 dirs = "6"
 freya = { version = "=0.5.4", features = ["terminal"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+getrandom = "=0.3.4"
 glob = "0.3"
+native-tls = "0.2"
 portable-pty = "0.9"
+rand = "0.8"
+reqwest = { version = "=0.13.6", features = ["blocking", "form", "json", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "=1.55.0", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-native-tls = "0.3"
+tokio-tungstenite = "0.29"
 
 [[bin]]
 name = "nosuckshell-next"

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Stand-in for ydotool: clicks, drags, and scrolls in headless sway only, never on the real desktop.
+cursor() { swaymsg "seat - cursor $*" >/dev/null; }
+case "$*" in
+  "debug") ;;
+  "click 0xC0") cursor press button1; sleep .05; cursor release button1 ;;
+  "click 0x40") cursor press button1 ;;
+  "click 0x80") cursor release button1 ;;
+  "mousemove -a -x "*) # A drag needs real motion. `cursor set` would only jump.
+    echo "$4,$6" >"$XDG_RUNTIME_DIR/scroll"; sleep .02; echo "$4, $6" >"$XDG_RUNTIME_DIR/cursor" ;;
+  "mousemove --wheel -x 0 -y "*) echo $((-$6)) >"$XDG_RUNTIME_DIR/scroll"; sleep .1 ;;
+  # Alt goes down and comes up again within one wtype process, so it cannot stay pressed.
+  "key 56:1") wtype -P Alt_L -s 1500 -p Alt_L & echo $! >"$XDG_RUNTIME_DIR/alt"; disown; sleep .4 ;;
+  "key 56:0") while kill -0 "$(cat "$XDG_RUNTIME_DIR/alt")" 2>/dev/null; do sleep .05; done ;;
+  *) echo "unsupported ydotool call: $*" >&2; exit 9 ;;
+esac

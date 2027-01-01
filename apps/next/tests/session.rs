@@ -383,7 +383,7 @@ impl ThrowawaySshd {
         let script = dir.join("session.sh");
         fs::write(
             &script,
-            "#!/bin/sh\nprintf 'REMOTEOPEN\\n'\nwhile IFS= read -r line; do\n  case \"$line\" in\n    size) printf 'SIZE:%s\\n' \"$(stty size)\" ;;\n    *) printf 'SESSIONGOT:%s\\n' \"$line\" ;;\n  esac\ndone\n",
+            "#!/bin/sh\nprintf 'REMOTEOPEN\\n'\nwhile IFS= read -r line; do\n  case \"$line\" in\n    size) stty size > \"$(dirname \"$0\")/size\" ;;\n    *) printf 'SESSIONGOT:%s\\n' \"$line\" ;;\n  esac\ndone\n",
         )
         .expect("session script");
         let mut permissions = fs::metadata(&script).expect("script metadata").permissions();
@@ -741,9 +741,11 @@ fn trust_host_confirms_a_host_key_question_that_is_not_in_english() {
     );
 }
 
-fn write_host_policy(ssh_dir: &Path, alias: &str, policy: &str) {
+fn write_host_policy(data_home: &Path, alias: &str, policy: &str) {
+    let dir = data_home.join("NoSuckShell Next");
+    fs::create_dir_all(&dir).expect("next data directory");
     fs::write(
-        ssh_dir.join("nosuckshell.metadata.json"),
+        dir.join("host-metadata.json"),
         format!(
             "{{\"hosts\":{{\"{alias}\":{{\"strictHostKeyPolicy\":\"{policy}\"}}}}}}"
         ),
@@ -756,7 +758,7 @@ fn accept_new_trusts_a_new_host_key_without_trust_host() {
     let _accessibility = AccessibilitySession::enable();
     let home = IsolatedHome::new();
     let (chosen, sshd) = prepare_chosen_host(&home, "harbor");
-    write_host_policy(&chosen, "harbor", "accept-new");
+    write_host_policy(&home.data_home(), "harbor", "accept-new");
     let _ = sshd;
 
     let app = start_app(home);
@@ -869,17 +871,9 @@ fn resize_window(pid: u32, width: i64, height: i64) {
     assert!(resized, "window size becomes {width}x{height}");
 }
 
-fn reported_size(pid: u32) -> Option<(u32, u32)> {
-    let text = window_text(pid);
-    let marker = text.to_uppercase();
-    let (index, width) = marker
-        .rfind("SIZE:")
-        .map(|index| (index, 5))
-        .or_else(|| marker.rfind("IZE:").map(|index| (index, 4)))?;
-    let rest = &text[index + width..];
-    let mut numbers = rest
-        .split(|ch: char| !ch.is_ascii_digit())
-        .filter(|part| !part.is_empty());
+fn reported_size(report: &Path) -> Option<(u32, u32)> {
+    let text = fs::read_to_string(report).ok()?;
+    let mut numbers = text.split_whitespace();
     let rows = numbers.next()?.parse().ok()?;
     let cols = numbers.next()?.parse().ok()?;
     Some((rows, cols))
@@ -893,6 +887,7 @@ fn the_session_view_follows_the_pane_size() {
     sshd.trust(&chosen.join("known_hosts"), "127.0.0.1");
     sshd.trust(&chosen.join("known_hosts"), "harbor");
 
+    let report = home.path().join("sshd/size");
     let app = start_app(home);
     let pid = app.child.id();
     wait_for_text(pid, "harbor");
@@ -901,7 +896,7 @@ fn the_session_view_follows_the_pane_size() {
     type_session_line(pid, "size");
     let mut first = None;
     let saw_first = wait_until(Duration::from_secs(8), || {
-        first = reported_size(pid);
+        first = reported_size(&report);
         first.is_some()
     });
     assert!(saw_first, "the remote reports the session size");
@@ -913,7 +908,7 @@ fn the_session_view_follows_the_pane_size() {
     type_session_line(pid, "size");
     let mut second = None;
     let changed = wait_until(Duration::from_secs(8), || {
-        second = reported_size(pid);
+        second = reported_size(&report);
         second.is_some_and(|size| size != (rows, cols))
     });
     assert!(
@@ -961,7 +956,7 @@ fn a_chosen_ssh_directory_is_passed_with_dash_f_and_its_known_hosts() {
     let _accessibility = AccessibilitySession::enable();
     let home = IsolatedHome::new();
     let (chosen, sshd) = prepare_chosen_host(&home, "harbor");
-    write_host_policy(&chosen, "harbor", "accept-new");
+    write_host_policy(&home.data_home(), "harbor", "accept-new");
     let default_known = home.ssh_dir().join("known_hosts");
 
     let app = start_app(home);
@@ -1041,5 +1036,98 @@ fn typing_in_the_session_view_reaches_the_remote() {
     assert!(
         text.contains("essiongotpingline"),
         "input typed in the session view reaches the remote, got: {text}"
+    );
+}
+
+#[test]
+fn a_host_key_policy_saved_in_the_organization_ui_is_the_policy_the_session_uses() {
+    let _accessibility = AccessibilitySession::enable();
+    let home = IsolatedHome::new();
+    let (chosen, sshd) = prepare_chosen_host(&home, "harbor");
+    let old_metadata = chosen.join("nosuckshell.metadata.json");
+    let old_contents = "{\"hosts\":{\"harbor\":{\"strictHostKeyPolicy\":\"ask\"}}}\n";
+    fs::write(&old_metadata, old_contents).expect("old metadata");
+    let next_metadata = home
+        .data_home()
+        .join("NoSuckShell Next")
+        .join("host-metadata.json");
+    let config = fs::read_to_string(chosen.join("config")).expect("ssh config");
+    let _ = sshd;
+
+    let app = start_app(home);
+    let pid = app.child.id();
+    wait_for_text(pid, "harbor");
+
+    let selected = wait_until(Duration::from_secs(6), || activate_control(pid, "Select harbor"));
+    assert!(selected, "select the saved host before setting its host-key policy");
+    let saved = wait_until(Duration::from_secs(6), || {
+        activate_control(pid, "Host-key accept-new harbor")
+    });
+    assert!(saved, "save accept-new from the organization UI");
+    let policy_saved = wait_until(Duration::from_secs(6), || {
+        fs::read_to_string(&next_metadata)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|value| {
+                value
+                    .get("hosts")
+                    .and_then(|hosts| hosts.get("harbor"))
+                    .and_then(|host| host.get("strictHostKeyPolicy"))
+                    .and_then(|policy| policy.as_str())
+                    .map(|policy| policy == "accept-new")
+            })
+            == Some(true)
+    });
+    assert!(
+        policy_saved,
+        "the organization UI saves accept-new in host-metadata.json, file: {:?}",
+        fs::read_to_string(&next_metadata).ok()
+    );
+
+    start_saved_host(pid, "harbor");
+    let text = wait_for_text(pid, "remoteopen");
+    assert!(
+        text.contains("remoteopen"),
+        "accept-new saved in the organization UI opens the session without Trust host, got: {text}"
+    );
+    assert!(
+        !activate_control(pid, "Trust host"),
+        "the session uses the organization UI policy and does not ask for Trust host"
+    );
+    assert_eq!(
+        fs::read_to_string(&old_metadata).unwrap(),
+        old_contents,
+        "the old SSH-directory metadata file stays unchanged"
+    );
+    assert_eq!(
+        fs::read_to_string(chosen.join("config")).unwrap(),
+        config,
+        "saving the host-key policy leaves the SSH config unchanged"
+    );
+}
+
+#[test]
+fn an_old_ssh_directory_host_key_policy_is_not_used_by_the_session() {
+    let _accessibility = AccessibilitySession::enable();
+    let home = IsolatedHome::new();
+    let (chosen, sshd) = prepare_chosen_host(&home, "harbor");
+    let old_metadata = chosen.join("nosuckshell.metadata.json");
+    let old_contents = "{\"hosts\":{\"harbor\":{\"strictHostKeyPolicy\":\"accept-new\"}}}\n";
+    fs::write(&old_metadata, old_contents).expect("old metadata");
+    let _ = sshd;
+
+    let app = start_app(home);
+    let pid = app.child.id();
+    wait_for_text(pid, "harbor");
+    start_saved_host(pid, "harbor");
+    let prompt = wait_for_text(pid, "sha256");
+    assert!(
+        prompt.contains("sha256"),
+        "the session asks when the organization metadata has no accept-new policy, got: {prompt}"
+    );
+    assert_eq!(
+        fs::read_to_string(&old_metadata).unwrap(),
+        old_contents,
+        "the old SSH-directory metadata file stays unchanged"
     );
 }

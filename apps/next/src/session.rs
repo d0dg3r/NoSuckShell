@@ -9,11 +9,34 @@ use freya::terminal::{TerminalBackend, TerminalError, TerminalOutput};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 
 use crate::hosts::{chosen_ssh_directory, platform_ssh_directory};
+use crate::identity::{resolve_session, SessionOverrides};
 
 const CONNECT_TIMEOUT_SECS: u32 = 3;
 
+#[derive(Clone)]
+pub struct QuickConnectTarget {
+    pub host: String,
+    pub user: String,
+    pub port: Option<u16>,
+    pub identity_file: String,
+    pub proxy_jump: String,
+    pub proxy_command: String,
+    pub auto_trust: bool,
+}
+
+enum SessionKind {
+    Quick(QuickConnectTarget),
+    Ssh {
+        alias: String,
+        overrides: SessionOverrides,
+    },
+    Local {
+        shell: PathBuf,
+    },
+}
+
 pub struct SessionBackend {
-    alias: String,
+    kind: SessionKind,
     writer: Option<Box<dyn Write + Send>>,
     master: Option<Box<dyn MasterPty + Send>>,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
@@ -36,9 +59,19 @@ impl Drop for SessionBackend {
 
 impl TerminalBackend for SessionBackend {
     fn start(&mut self, output: TerminalOutput) -> Result<(), TerminalError> {
-        let ssh = resolve_ssh().map_err(TerminalError::StartError)?;
-        let ssh_dir = chosen_ssh_directory().map_err(TerminalError::StartError)?;
-        let command = ssh_command(&ssh, &ssh_dir, &self.alias);
+        let command = match &self.kind {
+            SessionKind::Ssh { alias, overrides } => {
+                let ssh = resolve_ssh().map_err(TerminalError::StartError)?;
+                let ssh_dir = chosen_ssh_directory().map_err(TerminalError::StartError)?;
+                ssh_command(&ssh, &ssh_dir, alias, overrides)
+            }
+            SessionKind::Quick(target) => {
+                let ssh = resolve_ssh().map_err(TerminalError::StartError)?;
+                let ssh_dir = chosen_ssh_directory().map_err(TerminalError::StartError)?;
+                quick_command(&ssh, &ssh_dir, target)
+            }
+            SessionKind::Local { shell } => local_shell_command(shell),
+        };
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 24,
@@ -112,13 +145,112 @@ impl TerminalBackend for SessionBackend {
 pub fn prepare_session(alias: &str) -> Result<SessionBackend, String> {
     resolve_ssh()?;
     chosen_ssh_directory()?;
+    let overrides = resolve_session(alias)?;
     Ok(SessionBackend {
-        alias: alias.to_string(),
+        kind: SessionKind::Ssh {
+            alias: alias.to_string(),
+            overrides,
+        },
         writer: None,
         master: None,
         child: None,
         transcript: Arc::new(Mutex::new(String::new())),
     })
+}
+
+/// A session to a typed address. No host binding applies.
+pub fn prepare_quick_session(target: QuickConnectTarget) -> Result<SessionBackend, String> {
+    resolve_ssh()?;
+    chosen_ssh_directory()?;
+    Ok(SessionBackend {
+        kind: SessionKind::Quick(target),
+        writer: None,
+        master: None,
+        child: None,
+        transcript: Arc::new(Mutex::new(String::new())),
+    })
+}
+
+pub fn prepare_local_session() -> Result<SessionBackend, String> {
+    let shell = resolve_local_shell()?;
+    Ok(SessionBackend {
+        kind: SessionKind::Local { shell },
+        writer: None,
+        master: None,
+        child: None,
+        transcript: Arc::new(Mutex::new(String::new())),
+    })
+}
+
+fn resolve_local_shell() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        return usual_windows_shell();
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(shell) = env::var("SHELL") {
+            let trimmed = shell.trim();
+            if !trimmed.is_empty() {
+                return Ok(PathBuf::from(trimmed));
+            }
+        }
+        if let Some(shell) = account_login_shell() {
+            return Ok(shell);
+        }
+        Ok(PathBuf::from("/bin/sh"))
+    }
+}
+
+#[cfg(windows)]
+fn usual_windows_shell() -> Result<PathBuf, String> {
+    if let Ok(windir) = env::var("WINDIR") {
+        let powershell = PathBuf::from(&windir)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if powershell.is_file() {
+            return Ok(powershell);
+        }
+        let cmd = PathBuf::from(&windir).join("System32").join("cmd.exe");
+        if cmd.is_file() {
+            return Ok(cmd);
+        }
+    }
+    find_on_path("powershell")
+        .or_else(|| find_on_path("cmd"))
+        .ok_or_else(|| "The local shell was not found.".to_string())
+}
+
+#[cfg(not(windows))]
+fn account_login_shell() -> Option<PathBuf> {
+    let user = env::var("USER").or_else(|_| env::var("LOGNAME")).ok()?;
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    for line in passwd.lines() {
+        let mut fields = line.split(':');
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        if name != user {
+            continue;
+        }
+        let Some(shell) = fields.nth(5).map(str::trim) else {
+            continue;
+        };
+        if !shell.is_empty() {
+            return Some(PathBuf::from(shell));
+        }
+    }
+    None
+}
+
+fn local_shell_command(shell: &Path) -> CommandBuilder {
+    let mut command = CommandBuilder::new(shell);
+    #[cfg(not(windows))]
+    command.arg("-l");
+    command.env("TERM", "xterm-256color");
+    command
 }
 
 pub fn resolve_ssh() -> Result<PathBuf, String> {
@@ -174,17 +306,14 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn ssh_command(ssh: &Path, ssh_dir: &Path, alias: &str) -> CommandBuilder {
+fn ssh_base_command(ssh: &Path, ssh_dir: &Path, policy: &str) -> CommandBuilder {
     let mut command = CommandBuilder::new(ssh);
     if platform_ssh_directory().as_deref() != Some(ssh_dir) {
         command.arg("-F");
         command.arg(ssh_dir.join("config"));
     }
     command.arg("-o");
-    command.arg(format!(
-        "StrictHostKeyChecking={}",
-        host_key_policy(ssh_dir, alias)
-    ));
+    command.arg(format!("StrictHostKeyChecking={policy}"));
     command.arg("-o");
     command.arg(format!(
         "UserKnownHostsFile={}",
@@ -194,10 +323,71 @@ fn ssh_command(ssh: &Path, ssh_dir: &Path, alias: &str) -> CommandBuilder {
     command.arg(format!("ConnectTimeout={CONNECT_TIMEOUT_SECS}"));
     command.arg("-o");
     command.arg("ConnectionAttempts=1");
-    command.arg(alias);
     command.env("TERM", "xterm-256color");
     // Keep password, passphrase, and host-key questions in the session view.
     command.env("SSH_ASKPASS_REQUIRE", "never");
+    command
+}
+
+fn quick_command(ssh: &Path, ssh_dir: &Path, target: &QuickConnectTarget) -> CommandBuilder {
+    let policy = if target.auto_trust { "accept-new" } else { "ask" };
+    let mut command = ssh_base_command(ssh, ssh_dir, policy);
+    if let Some(port) = target.port {
+        command.arg("-p");
+        command.arg(port.to_string());
+    }
+    if !target.identity_file.is_empty() {
+        command.arg("-i");
+        command.arg(&target.identity_file);
+        command.arg("-o");
+        command.arg("IdentitiesOnly=yes");
+    }
+    if !target.proxy_jump.is_empty() {
+        command.arg("-J");
+        command.arg(&target.proxy_jump);
+    } else if !target.proxy_command.is_empty() {
+        command.arg("-o");
+        command.arg(format!("ProxyCommand={}", target.proxy_command));
+    }
+    if target.user.is_empty() {
+        command.arg(&target.host);
+    } else {
+        command.arg(format!("{}@{}", target.user, target.host));
+    }
+    command
+}
+
+fn ssh_command(
+    ssh: &Path,
+    ssh_dir: &Path,
+    alias: &str,
+    overrides: &SessionOverrides,
+) -> CommandBuilder {
+    let mut command = ssh_base_command(ssh, ssh_dir, host_key_policy(ssh_dir, alias));
+    if let Some(user) = overrides.user.as_deref() {
+        command.arg("-o");
+        command.arg(format!("User={user}"));
+    }
+    if let Some(host_name) = overrides.host_name.as_deref() {
+        command.arg("-o");
+        command.arg(format!("HostName={host_name}"));
+    }
+    if let Some(identity) = overrides.identity_file.as_deref() {
+        command.arg("-i");
+        command.arg(identity);
+        if overrides.identities_only {
+            command.arg("-o");
+            command.arg("IdentitiesOnly=yes");
+        }
+    }
+    if let Some(jump) = overrides.proxy_jump.as_deref() {
+        command.arg("-o");
+        command.arg(format!("ProxyJump={jump}"));
+    } else if let Some(proxy) = overrides.proxy_command.as_deref() {
+        command.arg("-o");
+        command.arg(format!("ProxyCommand={proxy}"));
+    }
+    command.arg(alias);
     command
 }
 
@@ -210,56 +400,59 @@ fn ssh_option_path(path: &Path) -> String {
     }
 }
 
-fn host_key_policy(ssh_dir: &Path, alias: &str) -> &'static str {
-    let path = metadata_path(ssh_dir);
-    let Ok(raw) = fs::read_to_string(path) else {
+fn host_key_policy(_ssh_dir: &Path, alias: &str) -> &'static str {
+    let Some(data) = dirs::data_local_dir() else {
         return "ask";
     };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    let Ok(store) = crate::metadata::load_metadata(&data.join("NoSuckShell Next")) else {
         return "ask";
     };
-    let Some(host) = value.get("hosts").and_then(|hosts| hosts.get(alias)) else {
-        return "ask";
-    };
-    match host
-        .get("strictHostKeyPolicy")
-        .and_then(|policy| policy.as_str())
-    {
-        Some("accept-new") => "accept-new",
-        Some("no") => "ask",
-        Some("ask") => "ask",
-        _ if host
-            .get("trustHostDefault")
-            .and_then(|flag| flag.as_bool())
-            == Some(true) =>
-        {
-            "accept-new"
-        }
-        _ => "ask",
+    match store.host(alias).host_key_policy {
+        crate::metadata::HostKeyPolicy::AcceptNew => "accept-new",
+        crate::metadata::HostKeyPolicy::Ask => "ask",
     }
 }
 
-fn metadata_path(ssh_dir: &Path) -> PathBuf {
-    if let Some(data) = dirs::data_local_dir() {
-        let next = data.join("NoSuckShell Next").join("nosuckshell.metadata.json");
-        if next.is_file() {
-            return next;
-        }
-    }
-    ssh_dir.join("nosuckshell.metadata.json")
-}
-
+/// True while the host-key question is the last thing in the transcript. Once it is answered,
+/// "yes" from Trust host would reach the remote shell.
 pub fn host_key_question_waiting(transcript: &str) -> bool {
     if host_key_changed(transcript) {
         return false;
     }
-    let has_fingerprint = transcript.contains("SHA256:") || transcript.contains("MD5:");
-    let asks = transcript.contains('?') || transcript.to_ascii_lowercase().contains("yes/no");
-    has_fingerprint && asks
+    if !(transcript.contains("SHA256:") || transcript.contains("MD5:")) {
+        return false;
+    }
+    if let Some((_, answer)) = transcript.rsplit_once(['?', '？']) {
+        return answer.trim().is_empty();
+    }
+    transcript
+        .to_ascii_lowercase()
+        .rsplit_once("yes/no")
+        .is_some_and(|(_, answer)| !answer.contains('\n'))
 }
 
 pub fn host_key_changed(transcript: &str) -> bool {
     let upper = transcript.to_ascii_uppercase();
     upper.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
         || upper.contains("HOST KEY VERIFICATION FAILED")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const QUESTION: &str = "ED25519 key fingerprint is SHA256:abc.\r\nAre you sure you want to continue connecting (yes/no/[fingerprint])? ";
+
+    #[test]
+    fn a_host_key_question_waits_until_it_is_answered() {
+        assert!(host_key_question_waiting(QUESTION));
+        assert!(!host_key_question_waiting(&format!("{QUESTION}yes\r\n")));
+        assert!(!host_key_question_waiting(&format!(
+            "{QUESTION}yes\r\nWelcome. 256 SHA256:def\r\n$ "
+        )));
+        assert!(host_key_question_waiting(
+            "SHA256:abc\r\nWeiter verbinden (yes/no/[fingerprint]) "
+        ));
+        assert!(!host_key_question_waiting("Password? "));
+    }
 }

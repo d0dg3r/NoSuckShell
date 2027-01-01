@@ -3,18 +3,107 @@ use std::sync::{Arc, Mutex};
 use freya::prelude::*;
 use freya::terminal::{Terminal, TerminalHandle, TerminalId};
 
-use crate::session::{host_key_question_waiting, prepare_session};
-use crate::{ACCENT, GROUND, LINE, MUTED, PANE, TEXT};
+use crate::identity;
+use crate::proxmux_api::InventoryItem;
+use crate::proxmux_console::ConsoleBackend;
+use crate::proxmux_store::StoredCluster;
+use crate::session::{
+    QuickConnectTarget, SessionBackend, host_key_changed, host_key_question_waiting,
+    prepare_local_session, prepare_quick_session, prepare_session,
+};
+use crate::{ACCENT, GROUND, LINE, MUTED, PANE, TEXT, WindowState, now_secs, persist_metadata};
 
 const DEFAULT_RATIO: f32 = 0.6;
 const MIN_RATIO: f32 = 0.2;
 const MAX_RATIO: f32 = 0.8;
+const STACKED_HEADER_WIDTH: f32 = 340.;
+
+/// What a session was started from. A split starts the same source again.
+#[derive(Clone)]
+pub enum SessionSource {
+    Saved(String),
+    Quick(QuickConnectTarget),
+    Local,
+    Console {
+        cluster: StoredCluster,
+        http_proxy_url: String,
+        item: InventoryItem,
+    },
+}
+
+impl SessionSource {
+    fn title(&self) -> String {
+        match self {
+            Self::Saved(alias) => alias.clone(),
+            Self::Quick(target) if target.user.is_empty() => format!("Quick: {}", target.host),
+            Self::Quick(target) => format!("Quick: {}@{}", target.user, target.host),
+            Self::Local => "Local session".to_string(),
+            Self::Console { item, .. } if item.kind == "Node" => format!("{} shell", item.name),
+            Self::Console { item, .. } => format!("{} console", item.name),
+        }
+    }
+
+    fn open(self) -> Result<OpenSession, String> {
+        let (handle, transcript) = match &self {
+            Self::Saved(alias) => start_backend(prepare_session(alias)?, SSH_FAILED)?,
+            Self::Quick(target) => {
+                start_backend(prepare_quick_session(target.clone())?, SSH_FAILED)?
+            }
+            Self::Local => start_backend(
+                prepare_local_session()?,
+                "The local shell could not be started.",
+            )?,
+            Self::Console {
+                cluster,
+                http_proxy_url,
+                item,
+            } => {
+                let backend =
+                    ConsoleBackend::new(cluster.clone(), http_proxy_url.clone(), item.clone());
+                let handle = TerminalHandle::new(TerminalId::new(), backend, None)
+                    .map_err(|_| "The console could not be opened.".to_string())?;
+                (handle, Default::default())
+            }
+        };
+        Ok(OpenSession {
+            source: self,
+            handle,
+            transcript,
+        })
+    }
+}
+
+const SSH_FAILED: &str = "The SSH session could not be started.";
+
+fn start_backend(
+    backend: SessionBackend,
+    failed: &str,
+) -> Result<(TerminalHandle, Arc<Mutex<String>>), String> {
+    let transcript = backend.transcript();
+    let handle = TerminalHandle::new(TerminalId::new(), backend, None).map_err(|error| {
+        if error.to_string().contains("ssh client was not found") {
+            "The ssh client was not found.".to_string()
+        } else {
+            failed.to_string()
+        }
+    })?;
+    Ok((handle, transcript))
+}
 
 #[derive(Clone)]
 pub struct OpenSession {
-    pub alias: String,
+    source: SessionSource,
     pub handle: TerminalHandle,
-    pub transcript: Arc<Mutex<String>>,
+    transcript: Arc<Mutex<String>>,
+}
+
+impl OpenSession {
+    fn transcript_matches(&self, check: fn(&str) -> bool) -> bool {
+        self.transcript
+            .lock()
+            .map(|text| check(&text))
+            .unwrap_or(false)
+    }
 }
 
 #[derive(Clone)]
@@ -75,198 +164,230 @@ pub fn drop_place(x: f32, y: f32, width: f32, height: f32) -> DropPlace {
     }
 }
 
-impl SplitNode {
-    fn id(&self) -> u64 {
-        match self {
-            Self::Pane { id, .. } | Self::Split { id, .. } => *id,
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub struct WorkspaceState {
+    pub window: WindowState,
     pub tree: State<SplitNode>,
-    pub focused: State<u64>,
-    pub next_id: State<u64>,
     pub session_error: State<Option<String>>,
     pub alt_held: State<bool>,
+    focused: State<u64>,
+    next_id: State<u64>,
+    new_split_ratio: State<f32>,
+    // Changes when a control gives the keyboard back to the focused pane.
+    focus_request: State<u64>,
 }
 
-pub fn open_saved_host(alias: &str) -> Result<OpenSession, String> {
-    let backend = prepare_session(alias)?;
-    let transcript = backend.transcript();
-    let handle = TerminalHandle::new(TerminalId::new(), backend, None).map_err(|error| {
-        let message = error.to_string();
-        if message.contains("ssh client was not found") {
-            "The ssh client was not found.".to_string()
-        } else {
-            "The SSH session could not be started.".to_string()
-        }
-    })?;
-    Ok(OpenSession {
-        alias: alias.to_string(),
-        handle,
-        transcript,
-    })
-}
-
-pub fn connect_focused(workspace: WorkspaceState, alias: &str) {
-    let pane_id = *workspace.focused.read();
-    connect_pane(workspace, pane_id, alias);
-}
-
-pub fn connect_pane(mut workspace: WorkspaceState, pane_id: u64, alias: &str) {
-    match open_saved_host(alias) {
-        Ok(session) => {
-            workspace.session_error.set(None);
-            workspace.focused.set(pane_id);
-            workspace.tree.write().set_session(pane_id, Some(session));
-        }
-        Err(message) => {
-            workspace.tree.write().set_session(pane_id, None);
-            workspace.session_error.set(Some(message));
-        }
-    }
-}
-
-pub fn drop_host_on_pane(workspace: WorkspaceState, pane_id: u64, alias: &str, place: DropPlace) {
-    let empty = workspace.tree.read().session(pane_id).is_none()
-        && workspace.tree.read().contains_pane(pane_id);
-    if empty {
-        connect_pane(workspace, pane_id, alias);
-        return;
-    }
-    if place == DropPlace::Center {
-        connect_pane(workspace, pane_id, alias);
-        return;
-    }
-    split_pane_with_host(workspace, pane_id, alias, place);
-}
-
-fn split_pane_with_host(
-    mut workspace: WorkspaceState,
-    pane_id: u64,
-    alias: &str,
-    place: DropPlace,
-) {
-    let new_session = match open_saved_host(alias) {
-        Ok(session) => session,
-        Err(message) => {
-            workspace.session_error.set(Some(message));
-            return;
-        }
-    };
-    let existing = workspace.tree.read().session(pane_id);
-    let split_id = workspace.alloc_id();
-    let new_pane_id = workspace.alloc_id();
-    let new_first = matches!(place, DropPlace::Left | DropPlace::Top);
-    let direction = if matches!(place, DropPlace::Top | DropPlace::Bottom) {
-        SplitDirection::Vertical
-    } else {
-        SplitDirection::Horizontal
-    };
-    let original = SplitNode::Pane {
-        id: pane_id,
-        session: existing,
-    };
-    let created = SplitNode::Pane {
-        id: new_pane_id,
-        session: Some(new_session),
-    };
-    let (first, second, ratio) = if new_first {
-        (created, original, 1. - DEFAULT_RATIO)
-    } else {
-        (original, created, DEFAULT_RATIO)
-    };
-    let replaced = workspace.tree.write().replace_pane(
-        pane_id,
-        SplitNode::Split {
-            id: split_id,
-            ratio,
-            direction,
-            first: Box::new(first),
-            second: Box::new(second),
-        },
-    );
-    if replaced {
-        workspace.focused.set(new_pane_id);
-        workspace.session_error.set(None);
-    }
-}
-
-pub fn close_session(mut workspace: WorkspaceState, pane_id: u64) {
-    workspace.tree.write().set_session(pane_id, None);
-    workspace.focused.set(pane_id);
-}
-
-pub fn split_pane(mut workspace: WorkspaceState, pane_id: u64) {
-    let alias = workspace
-        .tree
-        .read()
-        .session_alias(pane_id)
-        .map(str::to_string);
-    let Some(alias) = alias else {
-        return;
-    };
-    let empty = *workspace.alt_held.read();
-    let new_session = if empty {
-        None
-    } else {
-        match open_saved_host(&alias) {
-            Ok(session) => Some(session),
-            Err(message) => {
-                workspace.session_error.set(Some(message));
-                return;
-            }
-        }
-    };
-    let existing = workspace.tree.read().session(pane_id);
-    let split_id = workspace.alloc_id();
-    let new_pane_id = workspace.alloc_id();
-    let replaced = workspace.tree.write().replace_pane(
-        pane_id,
-        SplitNode::Split {
-            id: split_id,
-            ratio: DEFAULT_RATIO,
-            direction: SplitDirection::Horizontal,
-            first: Box::new(SplitNode::Pane {
-                id: pane_id,
-                session: existing,
-            }),
-            second: Box::new(SplitNode::Pane {
-                id: new_pane_id,
-                session: new_session,
-            }),
-        },
-    );
-    if replaced {
-        workspace.focused.set(new_pane_id);
-        workspace.session_error.set(None);
+pub fn use_workspace(window: WindowState) -> WorkspaceState {
+    WorkspaceState {
+        window,
+        tree: use_state(|| SplitNode::Pane {
+            id: 1,
+            session: None,
+        }),
+        session_error: use_state(|| None),
+        alt_held: use_state(|| false),
+        focused: use_state(|| 1),
+        next_id: use_state(|| 2),
+        new_split_ratio: use_state(|| DEFAULT_RATIO),
+        focus_request: use_state(|| 0),
     }
 }
 
 impl WorkspaceState {
     fn alloc_id(mut self) -> u64 {
-        let id = *self.next_id.read();
+        let id = *self.next_id.peek();
         self.next_id.set(id + 1);
         id
+    }
+
+    fn focus(mut self, pane_id: u64) {
+        self.focused.set(pane_id);
+        let next = self.focus_request.peek().wrapping_add(1);
+        self.focus_request.set(next);
+    }
+
+    fn refocus(self) {
+        let pane_id = *self.focused.peek();
+        self.focus(pane_id);
+    }
+
+    /// Start a session. A failure is shown and leaves every pane as it is.
+    fn open(mut self, source: SessionSource) -> Option<OpenSession> {
+        match source.open() {
+            Ok(session) => {
+                let mut notice = None;
+                if let SessionSource::Saved(alias) = &session.source {
+                    notice = identity::resolve_session(alias)
+                        .ok()
+                        .and_then(|overrides| overrides.missing_link);
+                    persist_metadata(self.window, |store| {
+                        store.host_mut(alias).last_used_at = Some(now_secs());
+                    });
+                }
+                self.session_error.set(notice);
+                Some(session)
+            }
+            Err(message) => {
+                self.session_error.set(Some(message));
+                None
+            }
+        }
+    }
+
+    pub fn open_in_focused(self, source: SessionSource) -> bool {
+        let pane_id = *self.focused.peek();
+        self.open_in_pane(pane_id, source)
+    }
+
+    fn open_in_pane(mut self, pane_id: u64, source: SessionSource) -> bool {
+        let Some(session) = self.open(source) else {
+            return false;
+        };
+        self.tree.write().set_session(pane_id, Some(session));
+        self.focus(pane_id);
+        true
+    }
+
+    fn drop_host(self, pane_id: u64, alias: String, place: DropPlace) {
+        let source = SessionSource::Saved(alias);
+        let empty = self.tree.peek().session(pane_id).is_none();
+        if empty || place == DropPlace::Center {
+            self.open_in_pane(pane_id, source);
+        } else if let Some(session) = self.open(source) {
+            self.split(pane_id, place, Some(session));
+        }
+    }
+
+    /// Duplicate the session into a new pane. Alt leaves the new pane empty.
+    fn split_pane(self, pane_id: u64) {
+        let Some(existing) = self.tree.peek().session(pane_id) else {
+            return;
+        };
+        let session = if *self.alt_held.peek() {
+            None
+        } else {
+            let Some(session) = self.open(existing.source) else {
+                return;
+            };
+            Some(session)
+        };
+        self.split(pane_id, DropPlace::Right, session);
+    }
+
+    fn split(mut self, pane_id: u64, place: DropPlace, session: Option<OpenSession>) {
+        let split_id = self.alloc_id();
+        let new_pane_id = self.alloc_id();
+        let ratio = *self.new_split_ratio.peek();
+        let existing = SplitNode::Pane {
+            id: pane_id,
+            session: self.tree.peek().session(pane_id),
+        };
+        let created = SplitNode::Pane {
+            id: new_pane_id,
+            session,
+        };
+        let direction = if matches!(place, DropPlace::Top | DropPlace::Bottom) {
+            SplitDirection::Vertical
+        } else {
+            SplitDirection::Horizontal
+        };
+        // The pane that was there keeps the larger share.
+        let (first, second, ratio) = if matches!(place, DropPlace::Left | DropPlace::Top) {
+            (created, existing, 1. - ratio)
+        } else {
+            (existing, created, ratio)
+        };
+        self.tree.write().replace_pane(
+            pane_id,
+            SplitNode::Split {
+                id: split_id,
+                ratio,
+                direction,
+                first: Box::new(first),
+                second: Box::new(second),
+            },
+        );
+        self.focus(new_pane_id);
+    }
+
+    fn close_session(mut self, pane_id: u64) {
+        self.tree.write().set_session(pane_id, None);
+        self.focus(pane_id);
+    }
+
+    /// Remove a pane and its session. The last pane stays, without its session.
+    fn close_pane(mut self, pane_id: u64) {
+        if !self.tree.write().remove_pane(pane_id) {
+            self.close_session(pane_id);
+            return;
+        }
+        let focused = *self.focused.peek();
+        let next = if self.tree.peek().contains_pane(focused) {
+            focused
+        } else {
+            self.tree.peek().first_pane()
+        };
+        self.focus(next);
+    }
+
+    fn cycle_new_split_ratio(mut self) {
+        let next = match *self.new_split_ratio.peek() {
+            ratio if ratio < 0.55 => 0.6,
+            ratio if ratio < 0.65 => 0.7,
+            _ => 0.5,
+        };
+        self.new_split_ratio.set(next);
+        self.refocus();
     }
 }
 
 impl SplitNode {
-    pub fn any_host_key_changed(&self) -> bool {
+    fn sessions(&self) -> Vec<&OpenSession> {
         match self {
-            Self::Pane { session, .. } => session.as_ref().is_some_and(|session| {
-                session
-                    .transcript
-                    .lock()
-                    .map(|text| crate::session::host_key_changed(&text))
-                    .unwrap_or(false)
-            }),
+            Self::Pane { session, .. } => session.iter().collect(),
             Self::Split { first, second, .. } => {
-                first.any_host_key_changed() || second.any_host_key_changed()
+                let mut sessions = first.sessions();
+                sessions.extend(second.sessions());
+                sessions
             }
         }
+    }
+
+    pub fn any_host_key_changed(&self) -> bool {
+        self.sessions()
+            .iter()
+            .any(|session| session.transcript_matches(host_key_changed))
+    }
+
+    pub fn saved_aliases(&self) -> Vec<String> {
+        self.sessions()
+            .iter()
+            .filter_map(|session| match &session.source {
+                SessionSource::Saved(alias) => Some(alias.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn first_pane(&self) -> u64 {
+        match self {
+            Self::Pane { id, .. } => *id,
+            Self::Split { first, .. } => first.first_pane(),
+        }
+    }
+
+    /// Put the sibling in the place of the split. False for the last pane.
+    fn remove_pane(&mut self, pane_id: u64) -> bool {
+        let Self::Split { first, second, .. } = self else {
+            return false;
+        };
+        let keep = match (first.as_ref(), second.as_ref()) {
+            (Self::Pane { id, .. }, _) if *id == pane_id => second.as_ref().clone(),
+            (_, Self::Pane { id, .. }) if *id == pane_id => first.as_ref().clone(),
+            _ => return first.remove_pane(pane_id) || second.remove_pane(pane_id),
+        };
+        *self = keep;
+        true
     }
 
     fn session(&self, pane_id: u64) -> Option<OpenSession> {
@@ -276,18 +397,6 @@ impl SplitNode {
             Self::Split { first, second, .. } => {
                 first.session(pane_id).or_else(|| second.session(pane_id))
             }
-        }
-    }
-
-    fn session_alias(&self, pane_id: u64) -> Option<&str> {
-        match self {
-            Self::Pane { id, session } if *id == pane_id => {
-                session.as_ref().map(|session| session.alias.as_str())
-            }
-            Self::Pane { .. } => None,
-            Self::Split { first, second, .. } => first
-                .session_alias(pane_id)
-                .or_else(|| second.session_alias(pane_id)),
         }
     }
 
@@ -331,8 +440,9 @@ impl SplitNode {
     }
 }
 
-pub fn split_workspace(workspace: WorkspaceState) -> impl IntoElement {
+pub fn split_workspace(workspace: WorkspaceState, narrow: bool) -> impl IntoElement {
     let tree = workspace.tree.read().clone();
+    let percent = (*workspace.new_split_ratio.read() * 100.).round() as u32;
     rect()
         .width(Size::flex(1.))
         .height(Size::fill())
@@ -348,22 +458,43 @@ pub fn split_workspace(workspace: WorkspaceState) -> impl IntoElement {
                 .cross_align(Alignment::Start)
                 .background((24, 34, 48))
                 .child(
-                    label()
-                        .text("Split workspace")
-                        .color(TEXT)
-                        .font_size(16.)
-                        .font_weight(FontWeight::SEMI_BOLD),
+                    rect()
+                        .horizontal()
+                        .width(Size::fill())
+                        .main_align(Alignment::SpaceBetween)
+                        .cross_align(Alignment::Center)
+                        .child(
+                            label()
+                                .text("Split workspace")
+                                .color(TEXT)
+                                .font_size(16.)
+                                .font_weight(FontWeight::SEMI_BOLD),
+                        )
+                        .child(pane_button(
+                            format!("New split {percent}/{}", 100 - percent),
+                            move || workspace.cycle_new_split_ratio(),
+                        )),
                 )
                 .child(rect().width(Size::fill()).height(Size::px(2.)).background(ACCENT)),
         )
-        .child(render_node(&tree, workspace))
+        .child(render_node(&tree, workspace, narrow))
 }
 
-fn render_node(node: &SplitNode, workspace: WorkspaceState) -> Element {
+fn pane_button(title: impl Into<String>, mut on_press: impl FnMut() + 'static) -> Button {
+    Button::new()
+        .flat()
+        .on_press(move |_| on_press())
+        .child(label().text(title.into()).color(ACCENT).font_size(12.).max_lines(1))
+}
+
+fn render_node(node: &SplitNode, workspace: WorkspaceState, narrow: bool) -> Element {
     match node {
         SplitNode::Pane { id, session } => PaneView {
             id: *id,
             session: session.clone(),
+            trust: session
+                .as_ref()
+                .is_some_and(|session| session.transcript_matches(host_key_question_waiting)),
             workspace,
         }
         .into_element(),
@@ -376,23 +507,24 @@ fn render_node(node: &SplitNode, workspace: WorkspaceState) -> Element {
         } => {
             let ratio = ratio.clamp(MIN_RATIO, MAX_RATIO);
             let direction = match direction {
-                SplitDirection::Horizontal => Direction::Horizontal,
-                SplitDirection::Vertical => Direction::Vertical,
+                SplitDirection::Horizontal if !narrow => Direction::Horizontal,
+                _ => Direction::Vertical,
             };
+            // The panel keys name the side, so a divider keeps its place when a side is split again.
             ResizableContainer::new()
                 .direction(direction)
                 .key(*id)
                 .panel(
                     ResizablePanel::new(PanelSize::percent(ratio * 100.))
                         .min_size(MIN_RATIO * 100.)
-                        .key(first.id())
-                        .child(render_node(first, workspace)),
+                        .key(0)
+                        .child(render_node(first, workspace, narrow)),
                 )
                 .panel(
                     ResizablePanel::new(PanelSize::percent((1. - ratio) * 100.))
                         .min_size(MIN_RATIO * 100.)
-                        .key(second.id())
-                        .child(render_node(second, workspace)),
+                        .key(1)
+                        .child(render_node(second, workspace, narrow)),
                 )
                 .into_element()
         }
@@ -403,12 +535,14 @@ fn render_node(node: &SplitNode, workspace: WorkspaceState) -> Element {
 struct PaneView {
     id: u64,
     session: Option<OpenSession>,
+    trust: bool,
     workspace: WorkspaceState,
 }
 
 impl PartialEq for PaneView {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
+            && self.trust == other.trust
             && match (&self.session, &other.session) {
                 (None, None) => true,
                 (Some(left), Some(right)) => left.handle == right.handle,
@@ -421,24 +555,28 @@ impl Component for PaneView {
     fn render(&self) -> impl IntoElement {
         let session_focus = use_a11y();
         let pane_id = self.id;
-        let mut workspace = self.workspace;
+        let workspace = self.workspace;
         let mut pane_area = use_state(Area::default);
         let drop_at = use_hook(|| Arc::new(Mutex::new(None::<(f32, f32)>)));
         let title = self
             .session
             .as_ref()
-            .map(|session| session.alias.clone())
+            .map(|session| session.source.title())
             .unwrap_or_else(|| "Empty pane".to_string());
-        let trust = self.session.as_ref().is_some_and(|session| {
-            session
-                .transcript
-                .lock()
-                .map(|text| host_key_question_waiting(&text))
-                .unwrap_or(false)
+        let focus_key = (
+            *workspace.focused.read() == pane_id,
+            self.session.as_ref().map(|session| session.handle.clone()),
+            *workspace.focus_request.read(),
+        );
+        use_side_effect_with_deps(&focus_key, move |(focused, session, _)| {
+            if *focused && session.is_some() {
+                session_focus.request_focus();
+            }
         });
         let mut pane = rect()
             .width(Size::fill())
             .height(Size::flex(1.))
+            .content(Content::Flex)
             .background(PANE)
             .a11y_role(AccessibilityRole::Group)
             .a11y_alt("Session view")
@@ -448,20 +586,34 @@ impl Component for PaneView {
                     .width(1.)
                     .alignment(BorderAlignment::Inner),
             )
-            .on_mouse_down(move |_| workspace.focused.set(pane_id));
+            .on_mouse_down(move |_| workspace.focus(pane_id));
+        // Above the session, because the session fills the rest of the pane.
+        if self.trust {
+            let handle = self.session.as_ref().map(|session| session.handle.clone());
+            pane = pane.child(
+                rect().a11y_alt("Trust host").padding(Gaps::new_all(8.)).child(
+                    Button::new()
+                        .on_press(move |_| {
+                            if let Some(handle) = handle.as_ref() {
+                                let _ = handle.write(b"yes\n");
+                            }
+                            workspace.focus(pane_id);
+                        })
+                        .child(label().text("Trust host").color(TEXT).font_size(14.)),
+                ),
+            );
+        }
+        // The keys keep the two views apart. Freya would otherwise reuse the focused node of a
+        // closed session under another id and end the app while a screen reader is active.
         if let Some(session) = self.session.clone() {
             let handle = session.handle.clone();
-            session_focus.request_focus();
             pane = pane.child(
-                rect().expanded().child(
+                rect().key("session").width(Size::fill()).height(Size::flex(1.)).padding(Gaps::new(12., 0., 0., 12.)).child(
                     Terminal::new(session.handle.clone())
                         .font_family("DejaVu Sans Mono")
                         .a11y_id(session_focus)
                         .a11y_alt("Session view")
-                        .on_mouse_down(move |_| {
-                            workspace.focused.set(pane_id);
-                            session_focus.request_focus();
-                        })
+                        .on_mouse_down(move |_| workspace.focus(pane_id))
                         .on_key_down(move |event: Event<KeyboardEventData>| {
                             let _ = handle.write_key(&event.key, event.modifiers);
                         }),
@@ -470,38 +622,28 @@ impl Component for PaneView {
         } else {
             pane = pane.child(
                 rect()
-                    .expanded()
+                    .key("empty")
+                    .width(Size::fill())
+                    .height(Size::flex(1.))
                     .center()
                     .child(label().text("Empty pane").color(MUTED).font_size(14.)),
             );
         }
-        if trust {
-            let handle = self.session.as_ref().map(|session| session.handle.clone());
-            pane = pane.child(
-                rect().a11y_alt("Trust host").child(
-                    Button::new()
-                        .on_press(move |_| {
-                            if let Some(handle) = handle.as_ref() {
-                                let _ = handle.write(b"yes\n");
-                            }
-                        })
-                        .child(label().text("Trust host").color(TEXT).font_size(14.)),
-                ),
-            );
-        }
-
         let can_split = self.session.is_some();
+        // The title and the controls do not fit side by side in a small pane.
+        let stacked_header = pane_area().width() < STACKED_HEADER_WIDTH;
         let drop_at_for_drop = drop_at.clone();
         DropZone::new(move |alias: String| {
             let area = pane_area();
             let point = drop_at_for_drop.lock().ok().and_then(|point| *point);
             let (x, y) = point.unwrap_or((area.width() / 2., area.height() / 2.));
             let place = drop_place(x, y, area.width(), area.height());
-            drop_host_on_pane(workspace, pane_id, &alias, place);
+            workspace.drop_host(pane_id, alias, place);
         })
         .child(
             rect()
                 .expanded()
+                .content(Content::Flex)
                 .on_sized(move |event: Event<SizedEventData>| pane_area.set(event.area))
                 .on_mouse_up({
                     let drop_at = drop_at.clone();
@@ -523,38 +665,39 @@ impl Component for PaneView {
                 })
                 .child(
                     rect()
-                        .horizontal()
                         .width(Size::fill())
-                        .height(Size::px(32.))
-                        .padding(Gaps::new(0., 8., 0., 8.))
-                        .main_align(Alignment::SpaceBetween)
-                        .cross_align(Alignment::Center)
+                        .padding(Gaps::new(4., 8., 4., 8.))
+                        .overflow(Overflow::Clip)
                         .background((24, 34, 48))
-                        .child(label().text(title).color(TEXT).font_size(14.))
-                        .child(if can_split {
+                        .maybe(!stacked_header, |header| {
+                            header
+                                .horizontal()
+                                .main_align(Alignment::SpaceBetween)
+                                .cross_align(Alignment::Center)
+                        })
+                        .child(
+                            label()
+                                .text(title)
+                                .color(TEXT)
+                                .font_size(14.)
+                                .max_lines(1)
+                                .text_overflow(TextOverflow::Ellipsis),
+                        )
+                        .child(
                             rect()
                                 .horizontal()
-                                .child(
-                                    Button::new()
-                                        .flat()
-                                        .on_press(move |_| split_pane(workspace, pane_id))
-                                        .child(label().text("Split").color(ACCENT).font_size(12.)),
-                                )
-                                .child(
-                                    Button::new()
-                                        .flat()
-                                        .on_press(move |_| close_session(workspace, pane_id))
-                                        .child(
-                                            label()
-                                                .text("Close session")
-                                                .color(ACCENT)
-                                                .font_size(12.),
-                                        ),
-                                )
-                                .into_element()
-                        } else {
-                            rect().into_element()
-                        }),
+                                .maybe_child(can_split.then(|| {
+                                    pane_button("Split", move || workspace.split_pane(pane_id))
+                                }))
+                                .maybe_child(can_split.then(|| {
+                                    pane_button("Close session", move || {
+                                        workspace.close_session(pane_id)
+                                    })
+                                }))
+                                .child(pane_button("Close pane", move || {
+                                    workspace.close_pane(pane_id)
+                                })),
+                        ),
                 )
                 .child(pane),
         )

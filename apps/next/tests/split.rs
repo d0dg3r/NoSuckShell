@@ -198,9 +198,7 @@ fn start_app(home: IsolatedHome) -> RunningApp {
         .env("YDOTOOL_SOCKET", "/run/user/1000/.ydotool_socket")
         .env_remove("SSH_AUTH_SOCK")
         .stdout(Stdio::null())
-        .stderr(Stdio::from(
-            fs::File::create("/tmp/nss-193-app.err").expect("app stderr"),
-        ))
+        .stderr(Stdio::inherit())
         .spawn()
         .expect("start nosuckshell-next");
     RunningApp {
@@ -422,7 +420,7 @@ impl ThrowawaySshd {
         let script = dir.join("session.sh");
         fs::write(
             &script,
-            "#!/bin/sh\nprintf 'REMOTEOPEN\\n'\nwhile IFS= read -r line; do\n  case \"$line\" in\n    size) printf 'SIZE:%s\\n' \"$(stty size)\" ;;\n    *) printf 'SESSIONGOT:%s\\n' \"$line\" ;;\n  esac\ndone\n",
+            "#!/bin/sh\nprintf 'REMOTEOPEN\\n'\nwhile IFS= read -r line; do\n  case \"$line\" in\n    exit) exit 0 ;;\n    size) printf 'SIZE:%s\\n' \"$(stty size)\" ;;\n    *) printf 'SESSIONGOT:%s\\n' \"$line\" ;;\n  esac\ndone\n",
         )
         .expect("session script");
         let mut permissions = fs::metadata(&script).expect("script metadata").permissions();
@@ -1189,4 +1187,239 @@ fn closing_a_session_leaves_the_pane_empty() {
         emptied,
         "closing a session leaves the pane empty, harbor sessions {sessions}, text {seen}"
     );
+}
+
+/// Window areas of the visible session views, from the top left.
+fn session_areas(pid: u32) -> Vec<(i32, i32, i32, i32)> {
+    let script = r#"
+import sys
+import gi
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+
+pid = int(sys.argv[1])
+Atspi.init()
+
+def walk(node, depth):
+    if node is None or depth > 32:
+        return
+    try:
+        if node.get_name() == "Session view" and node.get_role_name() == "terminal":
+            area = node.get_extents(Atspi.CoordType.WINDOW)
+            print(area.x, area.y, area.width, area.height)
+        count = node.get_child_count()
+    except Exception:
+        return
+    for index in range(count):
+        try:
+            walk(node.get_child_at_index(index), depth + 1)
+        except Exception:
+            continue
+
+desktop = Atspi.get_desktop(0)
+for index in range(desktop.get_child_count()):
+    app = desktop.get_child_at_index(index)
+    try:
+        if app is not None and app.get_process_id() == pid:
+            walk(app, 0)
+    except Exception:
+        continue
+"#;
+    let output = Command::new("python3")
+        .args(["-c", script, &pid.to_string()])
+        .output()
+        .expect("locate session views");
+    let mut areas: Vec<_> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace().map(|part| part.parse::<i32>().ok());
+            Some((parts.next()??, parts.next()??, parts.next()??, parts.next()??))
+        })
+        .collect();
+    areas.sort();
+    areas
+}
+
+fn wait_for_sessions(pid: u32, count: usize) -> Vec<(i32, i32, i32, i32)> {
+    let mut areas = Vec::new();
+    let found = wait_until(Duration::from_secs(10), || {
+        areas = session_areas(pid);
+        areas.len() == count
+    });
+    assert!(found, "{count} session views are visible, got: {areas:?}");
+    areas
+}
+
+fn start_harbor() -> (RunningApp, ThrowawaySshd, u32) {
+    let home = IsolatedHome::new();
+    let (_chosen, sshd) = prepare_hosts(&home, &["harbor"]);
+    let app = start_app(home);
+    let pid = app.child.id();
+    wait_for_text(pid, "harbor");
+    start_saved_host(pid, "harbor");
+    wait_for_text(pid, "remoteopen");
+    (app, sshd, pid)
+}
+
+/// Rows and columns of each session, oldest first. The terminal of its ssh client has them.
+fn session_sizes(pid: u32) -> Vec<(u32, u32)> {
+    let mut clients: Vec<u32> = fs::read_dir("/proc")
+        .expect("processes")
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter(|process| {
+            fs::read_to_string(format!("/proc/{process}/comm")).is_ok_and(|name| name.trim() == "ssh")
+                && is_descendant(pid, *process)
+        })
+        .collect();
+    clients.sort();
+    clients
+        .into_iter()
+        .filter_map(|process| {
+            let output = Command::new("stty")
+                .args(["-F", &format!("/proc/{process}/fd/0"), "size"])
+                .output()
+                .ok()?;
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            let (rows, columns) = text.trim().split_once(' ')?;
+            Some((rows.parse().ok()?, columns.parse().ok()?))
+        })
+        .collect()
+}
+
+/// Drag the divider of a 1400 pixel wide window from one share of the left pane to another.
+fn drag_divider(pid: u32, from: f32, to: f32) {
+    let (ox, oy) = window_origin(pid);
+    let position = |share: f32| ox + 342 + (1056. * share) as i32;
+    drag_to((position(from), oy + 450), (position(to), oy + 450));
+}
+
+fn wait_for_share(pid: u32, wanted: f32) {
+    let mut sizes = Vec::new();
+    let reached = wait_until(Duration::from_secs(6), || {
+        sizes = session_sizes(pid);
+        sizes.len() == 2 && {
+            let share = sizes[0].1 as f32 / (sizes[0].1 + sizes[1].1) as f32;
+            (share - wanted).abs() < 0.03
+        }
+    });
+    assert!(reached, "the left pane has a share of {wanted}, got sizes {sizes:?}");
+}
+
+#[test]
+fn closing_a_pane_removes_it_and_the_last_pane_stays() {
+    let _accessibility = AccessibilitySession::enable();
+    let (_app, _sshd, pid) = start_harbor();
+    split_focused_session(pid);
+    wait_for_sessions(pid, 2);
+
+    assert!(activate_control(pid, "Close pane"), "close a pane");
+    wait_for_sessions(pid, 1);
+    let ended = wait_until(Duration::from_secs(8), || {
+        ssh_sessions_for(pid, "harbor") == 1
+    });
+    assert!(ended, "closing a pane ends only its session");
+
+    assert!(activate_control(pid, "Close pane"), "close the last pane");
+    wait_for_sessions(pid, 0);
+    wait_for_text(pid, "emptypane");
+    let ended = wait_until(Duration::from_secs(8), || {
+        ssh_sessions_for(pid, "harbor") == 0
+    });
+    assert!(ended, "closing the last pane ends its session");
+
+    start_saved_host(pid, "harbor");
+    wait_for_sessions(pid, 1);
+}
+
+#[test]
+fn a_divider_can_be_dragged_between_the_limits() {
+    let _accessibility = AccessibilitySession::enable();
+    let (_app, _sshd, pid) = start_harbor();
+    split_focused_session(pid);
+    wait_for_sessions(pid, 2);
+    wait_for_share(pid, 0.6);
+
+    drag_divider(pid, 0.6, 0.4);
+    wait_for_share(pid, 0.4);
+    drag_divider(pid, 0.4, 0.05);
+    wait_for_share(pid, 0.2);
+    drag_divider(pid, 0.2, 0.95);
+    wait_for_share(pid, 0.8);
+}
+
+#[test]
+fn another_ratio_can_be_chosen_for_a_new_split() {
+    let _accessibility = AccessibilitySession::enable();
+    let (_app, _sshd, pid) = start_harbor();
+    assert!(activate_control(pid, "New split 60/40"), "choose 70/30");
+    let offered = wait_until(Duration::from_secs(4), || {
+        control_center(pid, "button", "New split 70/30").is_some()
+    });
+    assert!(offered, "the chosen ratio is shown");
+    split_focused_session(pid);
+    wait_for_sessions(pid, 2);
+    wait_for_share(pid, 0.7);
+}
+
+#[test]
+fn a_narrow_window_stacks_the_split() {
+    let _accessibility = AccessibilitySession::enable();
+    let (_app, _sshd, pid) = start_harbor();
+    split_focused_session(pid);
+    wait_for_share(pid, 0.6);
+    let wide = session_sizes(pid);
+    assert!(
+        wide[0].0 == wide[1].0,
+        "a wide window stays side by side, got: {wide:?}"
+    );
+
+    focus_window(pid);
+    for action in [
+        "hl.dsp.window.float({ action = 'enable' })",
+        "hl.dsp.window.resize({ x = 760, y = 700 })",
+    ] {
+        let status = Command::new("hyprctl")
+            .args(["dispatch", action])
+            .status()
+            .expect("resize window");
+        assert!(status.success(), "make the window narrow");
+    }
+    let mut sizes = Vec::new();
+    let stacked = wait_until(Duration::from_secs(8), || {
+        sizes = session_sizes(pid);
+        sizes.len() == 2 && sizes[0].1 == sizes[1].1 && sizes[0].0 > sizes[1].0
+    });
+    assert!(stacked, "a narrow window stacks the split, got: {sizes:?}");
+}
+
+#[test]
+fn typing_goes_to_the_new_pane_and_back_after_a_click() {
+    let _accessibility = AccessibilitySession::enable();
+    let (_app, _sshd, pid) = start_harbor();
+    split_focused_session(pid);
+    let areas = wait_for_sessions(pid, 2);
+    thread::sleep(Duration::from_millis(500));
+    let type_line = |line: &str| {
+        for args in [vec!["-d", "20", line], vec!["-k", "Return"]] {
+            let typed = Command::new("wtype").args(args).status().expect("type");
+            assert!(typed.success(), "type into the focused pane");
+        }
+    };
+    let left_text = || {
+        let text = visible_text(pid);
+        text.matches("gotleftline").count()
+    };
+    type_line("exit");
+    let closed_right = wait_until(Duration::from_secs(8), || {
+        ssh_sessions_for(pid, "harbor") == 1
+    });
+    assert!(closed_right, "the new pane has the keyboard");
+
+    let (ox, oy) = window_origin(pid);
+    click_at(ox + areas[0].0 + 40, oy + areas[0].1 + areas[0].3 / 2);
+    thread::sleep(Duration::from_millis(300));
+    type_line("leftline");
+    let typed = wait_until(Duration::from_secs(8), || left_text() == 1);
+    assert!(typed, "a click gives the keyboard to that pane");
 }
